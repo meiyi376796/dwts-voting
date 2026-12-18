@@ -1,8 +1,10 @@
 import unittest
 
+import numpy as np
 import pandas as pd
 
 from dwts_voting.audit import audit_data
+from dwts_voting.contexts import prepare_contexts
 from dwts_voting.events import event_score_totals, settlement_events
 from dwts_voting.rules import rule_for_season
 
@@ -42,12 +44,13 @@ class FoundationRegressionTests(unittest.TestCase):
         self.assertEqual(int(kinds["finale"]), 27)
         self.assertEqual(int(kinds["finale_staged"]), 7)
         self.assertEqual(int(kinds["administrative"]), 11)
-        self.assertEqual(int(events.in_validation.sum()), 290)
+        self.assertEqual(int(events.in_validation.sum()), 238)
 
     def test_staged_and_descriptive_finales(self):
         events = processed().events.set_index("event_id")
         staged = processed().events[processed().events.kind.eq("finale_staged")]
         self.assertEqual(sorted(staged.season), [16, 17, 18, 19, 21, 23, 25])
+        self.assertFalse(staged.in_validation.any())
         row = events.loc["S17-W11"]
         self.assertFalse(row.verified)
         self.assertTrue(row.likelihood_one)
@@ -61,16 +64,54 @@ class FoundationRegressionTests(unittest.TestCase):
         self.assertEqual(int(regular.k_eliminated), 1)
         self.assertEqual(regular.eliminated_names, "Sean Avery")
         self.assertEqual(int(regular.n_candidates), 11)
+        self.assertFalse(regular.in_validation)
+        self.assertEqual(regular.vote_weeks, "1")
+        self.assertEqual(regular.evidence_status, "stages_unresolved")
         pre = events.loc["S18-W02-PRE"]
         self.assertEqual(pre.kind, "administrative")
         self.assertEqual(pre.eliminated_names, "Diana Nyad")
         self.assertFalse(pre.in_validation)
         cumulative = events.loc["S33-W02"]
         self.assertEqual(cumulative.score_weeks, "1+2")
+        self.assertEqual(cumulative.vote_weeks, "1+2")
         self.assertEqual(int(cumulative.k_eliminated), 2)
+        self.assertEqual(cumulative.evidence_status, "episode_verified")
+        self.assertEqual(
+            events.loc["S33-W04"].evidence_status, "tentative_rule"
+        )
+        self.assertEqual(events.loc["S34-W02"].tie_policy, "fan_first")
         totals = event_score_totals(data.panel, cumulative)
         tori = totals.loc[totals.contestant_id.eq("S33-C001"), "judge_total"]
         self.assertEqual(float(tori.iloc[0]), 36.0)
+
+    def test_verified_carryover_distinguishes_score_and_vote_windows(self):
+        data = processed()
+        contexts = {
+            c.event_id: c
+            for c in prepare_contexts(data.panel, data.events)
+        }
+        for season in (28, 29):
+            context = contexts[f"S{season}-W02"]
+            self.assertEqual(
+                (context.score_weeks, context.vote_weeks), ("1+2", "2")
+            )
+            self.assertTrue(context.in_validation)
+            self.assertEqual(context.vote_scope, "weekly")
+        for season, week in ((28, 4), (28, 6), (30, 2), (34, 2), (34, 6)):
+            context = contexts[f"S{season:02d}-W{week:02d}"]
+            self.assertEqual(context.score_weeks, f"{week - 1}+{week}")
+            self.assertEqual(context.score_weeks, context.vote_weeks)
+            self.assertEqual(context.vote_scope, "pooled")
+            self.assertTrue(context.in_validation)
+            rows = data.panel[
+                (data.panel.season == season)
+                & data.panel.week.isin([week - 1, week])
+            ]
+            totals = rows.groupby("contestant_id").judge_total.sum()
+            np.testing.assert_allclose(
+                context.judge_total,
+                totals.loc[context.contestant_ids],
+            )
 
     def test_withdrawals_are_administrative(self):
         admin = processed().events[processed().events.kind.eq("administrative")]

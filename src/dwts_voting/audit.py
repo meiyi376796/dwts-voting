@@ -107,9 +107,6 @@ def audit_data(
         "processed": {
             "contestants": int(len(contestants)),
             "active_contestant_weeks": int(len(panel)),
-            "active_season_weeks": int(
-                processed.events.kind.ne("administrative").sum()
-            ),
             "elimination_records": int(contestants.elimination_week.notna().sum()),
             "withdrawals": int(contestants.is_withdrew.sum()),
             "finalists": int(contestants.is_finalist.sum()),
@@ -172,7 +169,7 @@ def write_audit(summary: dict, anomalies: pd.DataFrame, directory: str | Path) -
         "## Processed data",
         "- Active contestant-week rows: "
         f"{summary['processed']['active_contestant_weeks']}.",
-        f"- Active season-week events: {summary['processed']['active_season_weeks']}.",
+        f"- Settlement events: {summary['processed']['settlement_events']}.",
         f"- Withdrawals: {summary['processed']['withdrawals']}; "
         f"finale weeks: {summary['processed']['finale_weeks']}.",
         "- Elimination labels without scores in that week: "

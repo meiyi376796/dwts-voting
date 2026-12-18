@@ -33,20 +33,25 @@ class ShareBounds:
 
 
 def _lp_constraint_matrices(
-    judge_share: np.ndarray, eliminated: tuple[int, ...]
+    judge_share: np.ndarray, eliminated: tuple[int, ...],
+    mixed_order: tuple[int, int, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """A_ub p <= b_ub encoding p_e - p_h <= j_h - j_e."""
+    """Encode combined-share dominance for direct and mixed eliminations."""
     n = len(judge_share)
-    survivors = [h for h in range(n) if h not in eliminated]
+    if mixed_order is None:
+        pairs = [(e, h) for e in eliminated for h in range(n) if h not in eliminated]
+    else:
+        automatic, judge_out, saved = mixed_order
+        pairs = [(e, h) for e in mixed_order for h in range(n) if h not in mixed_order]
+        pairs.extend([(automatic, judge_out), (automatic, saved)])
     rows, rhs = [], []
-    for e in eliminated:
-        for h in survivors:
-            row = np.zeros(n)
-            row[e] = 1.0
-            row[h] = -1.0
-            rows.append(row)
-            rhs.append(judge_share[h] - judge_share[e])
-    return np.asarray(rows), np.asarray(rhs)
+    for worse, better in pairs:
+        row = np.zeros(n)
+        row[worse] = 1.0
+        row[better] = -1.0
+        rows.append(row)
+        rhs.append(judge_share[better] - judge_share[worse])
+    return np.asarray(rows).reshape(-1, n), np.asarray(rhs)
 
 
 def _solve_lp(
@@ -69,12 +74,13 @@ def _solve_lp(
 
 
 def percentage_share_bounds(
-    judge_share: np.ndarray, eliminated: tuple[int, ...]
+    judge_share: np.ndarray, eliminated: tuple[int, ...],
+    mixed_order: tuple[int, int, int] | None = None,
 ) -> ShareBounds:
     """Per-contestant LP bounds for percentage events."""
     judge_share = np.asarray(judge_share, dtype=float)
     n = len(judge_share)
-    a_ub, b_ub = _lp_constraint_matrices(judge_share, eliminated)
+    a_ub, b_ub = _lp_constraint_matrices(judge_share, eliminated, mixed_order)
     a_eq = np.ones((1, n))
     b_eq = np.ones(1)
     probe = _solve_lp(np.zeros(n), a_ub, b_ub, a_eq, b_eq)
@@ -102,12 +108,13 @@ def percentage_share_bounds(
 
 
 def max_entropy_point(
-    judge_share: np.ndarray, eliminated: tuple[int, ...]
+    judge_share: np.ndarray, eliminated: tuple[int, ...],
+    mixed_order: tuple[int, int, int] | None = None,
 ) -> np.ndarray:
     """The unique static maximum-entropy feasible point."""
     judge_share = np.asarray(judge_share, dtype=float)
     n = len(judge_share)
-    a_ub, b_ub = _lp_constraint_matrices(judge_share, eliminated)
+    a_ub, b_ub = _lp_constraint_matrices(judge_share, eliminated, mixed_order)
 
     def objective(p: np.ndarray) -> float:
         p = np.maximum(p, 1e-15)
@@ -207,6 +214,7 @@ def rank_share_bounds(
     eliminated: tuple[int, ...],
     mode: str = "direct",
     tie_policy: str = "uniform",
+    mixed_order: tuple[int, int, int] | None = None,
 ) -> ShareBounds:
     """Share limits from compatible fan orderings."""
     judge_share = np.asarray(judge_share, dtype=float)
@@ -214,8 +222,14 @@ def rank_share_bounds(
     judge_rank = rankdata(-judge_share, method="average")
     survivors = [h for h in range(n) if h not in eliminated]
     scale = 2 * n + 3 if tie_policy == "fan_first" else 2
-    if mode == "direct":
-        constraints = [(e, h) for e in eliminated for h in survivors]
+    if mode in ("direct", "mixed"):
+        if mode == "mixed":
+            auto, judge_out, saved = mixed_order
+            trio = set(mixed_order)
+            constraints = [(i, j) for i in trio for j in range(n) if j not in trio]
+            constraints.extend(((auto, judge_out), (auto, saved)))
+        else:
+            constraints = [(e, h) for e in eliminated for h in survivors]
         solved = _rank_milp_bounds(judge_rank, constraints, scale)
         if solved is None:
             return ShareBounds(
@@ -261,24 +275,22 @@ def static_rank_baseline(
     context: EventContext, draws: int, rng: np.random.Generator
 ) -> tuple[np.ndarray, float]:
     """Symmetric Dirichlet(1) conditioned on the observed event (rank static)."""
-    kept = []
-    batch = draws
+    share_sum = np.zeros(context.n)
+    weight_sum = 0.0
     accepted = 0
     total = 0
     for _ in range(8):
-        cloud = rng.dirichlet(np.ones(context.n), size=batch)
+        cloud = rng.dirichlet(np.ones(context.n), size=draws)
         likelihood = event_likelihood(context, cloud)
-        good = cloud[likelihood > 0]
-        kept.append(good)
-        accepted += len(good)
-        total += batch
+        accepted += int((likelihood > 0).sum())
+        share_sum += likelihood @ cloud
+        weight_sum += likelihood.sum()
+        total += draws
         if accepted >= draws // 2:
             break
-        batch = draws
     if not accepted:
         return np.full(context.n, np.nan), 0.0
-    pooled = np.vstack(kept)
-    return pooled.mean(axis=0), accepted / total
+    return share_sum / weight_sum, accepted / total
 
 
 def feasibility_table(
@@ -295,20 +307,24 @@ def feasibility_table(
         if not context.in_validation:
             continue
         if context.method == "percentage" and context.mode != "ordering":
-            bounds = percentage_share_bounds(context.judge_share, context.eliminated)
+            mixed_order = context.mixed_order if context.mode == "mixed" else None
+            bounds = percentage_share_bounds(
+                context.judge_share, context.eliminated, mixed_order
+            )
             static_point = (
-                max_entropy_point(context.judge_share, context.eliminated)
+                max_entropy_point(context.judge_share, context.eliminated, mixed_order)
                 if bounds.feasible
                 else np.full(context.n, np.nan)
             )
             static_acceptance = np.nan
             rank_min = rank_max = np.full(context.n, np.nan)
-        elif context.method == "rank" and context.mode in ("direct", "save"):
+        elif context.method == "rank" and context.mode in ("direct", "save", "mixed"):
             bounds = rank_share_bounds(
                 context.judge_share,
                 context.eliminated,
                 mode=context.mode,
                 tie_policy=context.tie_policy,
+                mixed_order=context.mixed_order,
             )
             static_point, static_acceptance = static_rank_baseline(
                 context, static_draws, rng

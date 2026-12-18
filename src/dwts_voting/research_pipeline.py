@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .calibration import simulate_calibration
@@ -17,12 +18,12 @@ from .counterfactual import (
     finale_rule_comparison,
     perturbation_flips,
 )
-from .factors import build_factor_frame, channel_comparison, placement_model
+from .factors import build_factor_frame, fit_channels, fit_placements
 from .feasibility import feasibility_table
 from .filter import infer
 from .paths import OUTPUTS, PROCESSED_DATA
 from .pipeline import run_pipeline
-from .policy import policy_analysis
+from .policy import finale_policy, policy_analysis
 from .season_paths import all_season_paths
 from .serialization import json_safe
 from .validation import (
@@ -80,6 +81,11 @@ def _prepare_directories(output_dir: Path) -> tuple[Path, Path]:
     return model_dir, analysis_dir
 
 
+def _csv(path: Path, frame: pd.DataFrame) -> None:
+    """Write a UTF-8 with BOM CSV without the index."""
+    frame.to_csv(path, index=False, encoding="utf-8-sig")
+
+
 def _run_inference_stage(
     panel: pd.DataFrame,
     events: pd.DataFrame,
@@ -89,10 +95,13 @@ def _run_inference_stage(
     keep_samples: int,
     calibration_batches: int,
     calibration_draws: int,
+    workers: int = 1,
 ) -> InferenceOutputs:
     """Tune, filter, validate and calibrate; write the model outputs."""
     print("== tuning on development seasons 1-21 ==", flush=True)
-    tuning, selected = tune_hyperparameters(panel, events, draws=tuning_draws)
+    tuning, selected = tune_hyperparameters(
+        panel, events, draws=tuning_draws, workers=workers
+    )
     print(f"Selected parameters: {selected}", flush=True)
     estimates, weekly, samples = infer(
         panel,
@@ -117,35 +126,30 @@ def _run_inference_stage(
             "results",
             "is_withdrew",
             "is_finalist",
+            "judge_total",
         ]
-    ]
+    ].rename(columns={"judge_total": "recorded_week_judge_total"})
     estimates = estimates.merge(
         static,
         on=["contestant_id", "season", "week"],
         how="left",
         validate="one_to_one",
     )
-    estimates["evidence_level"] = "event_conditioned_inversion_not_prediction"
-    estimates.to_csv(
-        model_dir / "fan_vote_estimates.csv", index=False, encoding="utf-8-sig"
-    )
-    weekly.to_csv(
-        model_dir / "weekly_diagnostics.csv", index=False, encoding="utf-8-sig"
-    )
-    tuning.to_csv(
-        model_dir / "hyperparameter_tuning.csv", index=False, encoding="utf-8-sig"
-    )
-    ablation_table(tuning, selected).to_csv(
-        model_dir / "ablation_metrics.csv", index=False, encoding="utf-8-sig"
-    )
+    estimates["evidence_level"] = estimates.estimate_status.map({
+        "conditioned": "event_conditioned_estimate",
+        "conditioned_low_ess": "event_conditioned_low_ess",
+        "descriptive_only": "descriptive_unresolved_window",
+        "unconstrained": "unconstrained_latent_vote_share",
+        "prior_fallback_no_compatible_draw": "fallback_not_event_conditioned",
+    })
+    _csv(model_dir / "fan_vote_estimates.csv", estimates)
+    _csv(model_dir / "weekly_diagnostics.csv", weekly)
+    _csv(model_dir / "hyperparameter_tuning.csv", tuning)
+    _csv(model_dir / "ablation_metrics.csv", ablation_table(tuning, selected))
     validation, finale_validation = validation_tables(weekly)
     validation["evidence_level"] = "rolling_outcome_validation_not_vote_accuracy"
-    validation.to_csv(
-        model_dir / "validation_metrics.csv", index=False, encoding="utf-8-sig"
-    )
-    finale_validation.to_csv(
-        model_dir / "finale_validation.csv", index=False, encoding="utf-8-sig"
-    )
+    _csv(model_dir / "validation_metrics.csv", validation)
+    _csv(model_dir / "finale_validation.csv", finale_validation)
     consistency = historical_consistency(weekly)
     (model_dir / "historical_consistency.json").write_text(
         json.dumps(json_safe(consistency), ensure_ascii=False, indent=2),
@@ -155,30 +159,16 @@ def _run_inference_stage(
     print("== structural feasibility ranges ==", flush=True)
     feasibility = feasibility_table(panel, events)
     feasibility["evidence_level"] = "rule_implied_bounds_not_estimates"
-    feasibility.to_csv(
-        model_dir / "feasibility_bounds.csv", index=False, encoding="utf-8-sig"
-    )
+    _csv(model_dir / "feasibility_bounds.csv", feasibility)
 
     if calibration_batches > 0:
         print("== synthetic recovery calibration ==", flush=True)
-        calibration, calibration_detail, calibration_weekly = simulate_calibration(
+        calibration, detail, calibration_weekly = simulate_calibration(
             selected, batches=calibration_batches, draws=calibration_draws
         )
-        calibration.to_csv(
-            model_dir / "simulation_calibration.csv",
-            index=False,
-            encoding="utf-8-sig",
-        )
-        calibration_detail.to_csv(
-            model_dir / "simulation_calibration_estimates.csv",
-            index=False,
-            encoding="utf-8-sig",
-        )
-        calibration_weekly.to_csv(
-            model_dir / "simulation_calibration_diagnostics.csv",
-            index=False,
-            encoding="utf-8-sig",
-        )
+        _csv(model_dir / "simulation_calibration.csv", calibration)
+        _csv(model_dir / "simulation_calibration_estimates.csv", detail)
+        _csv(model_dir / "simulation_calibration_diagnostics.csv", calibration_weekly)
     else:
         calibration = pd.DataFrame()
     return InferenceOutputs(
@@ -200,68 +190,62 @@ def _run_rule_stage(
     """Run paired rule comparisons, case analyses and alignment metrics."""
     print("== paired four-rule comparison ==", flush=True)
     rule_outputs = {}
+    single_summaries = []
     for regime in ["prior_predictive", "posterior"]:
         rule_weekly, rule_season, rule_summary = compare_rules(samples, regime)
         rule_weekly["regime"] = regime
         rule_season["regime"] = regime
         rule_summary["regime"] = regime
         rule_outputs[regime] = (rule_weekly, rule_season, rule_summary)
-    pd.concat([v[0] for v in rule_outputs.values()]).to_csv(
+        single = compare_rules(samples, regime, single_only=True)[2]
+        single_summaries.append(single.assign(regime=regime))
+    _csv(
+        analysis_dir / "rule_summary_single.csv",
+        pd.concat(single_summaries, ignore_index=True),
+    )
+    _csv(
         analysis_dir / "rule_weekly_comparison.csv",
-        index=False,
-        encoding="utf-8-sig",
+        pd.concat([v[0] for v in rule_outputs.values()]),
     )
-    pd.concat([v[1] for v in rule_outputs.values()]).to_csv(
+    _csv(
         analysis_dir / "rule_season_comparison.csv",
-        index=False,
-        encoding="utf-8-sig",
+        pd.concat([v[1] for v in rule_outputs.values()]),
     )
-    pd.concat([v[2] for v in rule_outputs.values()]).to_csv(
-        analysis_dir / "rule_summary.csv", index=False, encoding="utf-8-sig"
+    _csv(
+        analysis_dir / "rule_summary.csv",
+        pd.concat([v[2] for v in rule_outputs.values()]),
     )
     alignment_weekly, alignment_summary = alignment_metrics(
         samples, "prior_predictive"
     )
-    alignment_weekly.to_csv(
-        analysis_dir / "alignment_weekly.csv", index=False, encoding="utf-8-sig"
-    )
-    alignment_summary.to_csv(
-        analysis_dir / "alignment_summary.csv", index=False, encoding="utf-8-sig"
-    )
+    _csv(analysis_dir / "alignment_weekly.csv", alignment_weekly)
+    _csv(analysis_dir / "alignment_summary.csv", alignment_summary)
     flip_frames = []
-    for delta in (0.005, 0.01, 0.02):
-        flip_weekly, flip_summary = perturbation_flips(
-            samples, "prior_predictive", delta=delta
-        )
-        flip_weekly["delta"] = delta
-        flip_summary["delta"] = delta
-        flip_frames.append((flip_weekly, flip_summary))
-    pd.concat([f[0] for f in flip_frames]).to_csv(
+    for regime in ("prior_predictive", "posterior"):
+        for delta in (0.005, 0.01, 0.02):
+            flip_weekly, flip_summary = perturbation_flips(
+                samples, regime, delta=delta
+            )
+            flip_frames.append(
+                (
+                    flip_weekly.assign(delta=delta, regime=regime),
+                    flip_summary.assign(delta=delta, regime=regime),
+                )
+            )
+    _csv(
         analysis_dir / "perturbation_weekly.csv",
-        index=False,
-        encoding="utf-8-sig",
+        pd.concat([f[0] for f in flip_frames]),
     )
-    pd.concat([f[1] for f in flip_frames]).to_csv(
+    _csv(
         analysis_dir / "perturbation_summary.csv",
-        index=False,
-        encoding="utf-8-sig",
+        pd.concat([f[1] for f in flip_frames]),
     )
     cases, case_weekly = controversial_cases(samples, estimates)
     cases["evidence_level"] = "model_based_counterfactual"
-    cases.to_csv(
-        analysis_dir / "controversial_cases.csv", index=False, encoding="utf-8-sig"
-    )
-    case_weekly.to_csv(
-        analysis_dir / "controversial_weekly.csv",
-        index=False,
-        encoding="utf-8-sig",
-    )
+    _csv(analysis_dir / "controversial_cases.csv", cases)
+    _csv(analysis_dir / "controversial_weekly.csv", case_weekly)
     finales = finale_rule_comparison(samples)
-    finales.to_csv(
-        analysis_dir / "finale_rule_comparison.csv",
-        index=False,
-        encoding="utf-8-sig",
-    )
+    _csv(analysis_dir / "finale_rule_comparison.csv", finales)
     return RuleOutputs(
         rule_outputs=rule_outputs,
         alignment_summary=alignment_summary,
@@ -277,98 +261,139 @@ def _run_factor_stage(
     n_paths: int,
     factor_bootstrap: int,
     placement_bootstrap: int,
+    no_judge_samples: dict | None = None,
 ) -> FactorOutputs:
-    """Fit the two-channel mixed models and the placement model."""
-    print("== season paths and two-channel mixed models ==", flush=True)
-    paths = all_season_paths(
-        samples,
-        n_paths=n_paths,
-        beta=selected["beta"],
-        rho=selected["rho"],
-        kappa=selected["kappa"],
-    )
+    """Fit the crossed REML channels and the official placement model."""
+    print("== season paths and crossed REML models ==", flush=True)
+    paths = all_season_paths(samples, n_paths=n_paths, **selected)
     frame = build_factor_frame(
-        panel, contestants, paths, samples, n_paths_used=min(10, n_paths)
+        panel, contestants, paths, samples, n_paths_used=n_paths
     )
-    channel_table, variance_table = channel_comparison(
-        frame, n_bootstrap=factor_bootstrap
+    fitted = fit_channels(frame, n_bootstrap=factor_bootstrap)
+    channel_table = fitted.coefficients.assign(
+        evidence_level="conditional_association_not_causal"
     )
-    channel_table["evidence_level"] = "conditional_association_not_causal"
-    channel_table.to_csv(
-        analysis_dir / "factor_channel_coefficients.csv",
-        index=False,
-        encoding="utf-8-sig",
-    )
-    variance_table.to_csv(
-        analysis_dir / "factor_variance_components.csv",
-        index=False,
-        encoding="utf-8-sig",
-    )
-    sensitivity_rows = []
-    for label, kwargs in {
-        "exclude_relay_week": {"exclude_relay_week": True},
-        "exclude_allstar_season_15": {"exclude_seasons": (15,)},
-    }.items():
+    _csv(analysis_dir / "factor_channel_coefficients.csv", channel_table)
+    _csv(analysis_dir / "factor_variance_components.csv", fitted.variances)
+    _csv(analysis_dir / "factor_partner_effects.csv", fitted.partners)
+    variants = {
+        "exclude_relay_week": (paths, samples, {"exclude_relay_week": True}),
+        "exclude_allstar_season_15": (
+            paths,
+            samples,
+            {"exclude_seasons": (15,)},
+        ),
+    }
+    if no_judge_samples is not None:
+        alternative = all_season_paths(
+            no_judge_samples, n_paths=n_paths, **{**selected, "beta": 0.0}
+        )
+        variants["beta_zero"] = (alternative, no_judge_samples, {})
+    sensitivity_rows = [
+        channel_table.assign(
+            variant="main", n_contestant_weeks=len(frame.rows)
+        )
+    ]
+    for label, (path_collection, particle_collection, kwargs) in variants.items():
+        print(f"  factor sensitivity: {label}", flush=True)
         variant = build_factor_frame(
             panel,
             contestants,
-            paths,
-            samples,
-            n_paths_used=2,
+            path_collection,
+            particle_collection,
+            n_paths_used=n_paths,
+            reference_scales=(frame.scale_judge, frame.scale_fan),
             **kwargs,
         )
-        fan_fit = channel_comparison(variant, n_bootstrap=0)[0]
-        fan_fit["variant"] = label
-        sensitivity_rows.append(fan_fit)
-    pd.concat(sensitivity_rows).to_csv(
+        result = fit_channels(variant, n_bootstrap=0).coefficients
+        sensitivity_rows.append(
+            result.assign(
+                variant=label, n_contestant_weeks=len(variant.rows)
+            )
+        )
+    _csv(
         analysis_dir / "factor_sensitivity.csv",
-        index=False,
-        encoding="utf-8-sig",
+        pd.concat(sensitivity_rows, ignore_index=True),
     )
-    placement = placement_model(
+    print("  official placement model", flush=True)
+    placement, partners = fit_placements(
         contestants, n_bootstrap=placement_bootstrap
     )
     placement["evidence_level"] = "recorded_placements_association"
-    placement.to_csv(
-        analysis_dir / "placement_model.csv", index=False, encoding="utf-8-sig"
-    )
+    _csv(analysis_dir / "placement_model.csv", placement)
+    _csv(analysis_dir / "placement_partner_effects.csv", partners)
     return FactorOutputs(channel_table=channel_table, placement=placement)
 
 
 def _run_policy_stage(samples: dict, analysis_dir: Path) -> PolicyOutputs:
-    """Evaluate the vote-gap compression policy on both regimes."""
-    print("== vote-gap compression policy ==", flush=True)
-    policy_results = {}
-    for regime in ["prior_predictive", "posterior"]:
-        policy_results[regime] = policy_analysis(samples, regime)
-    scope_table = pd.concat(
-        [
-            result["scope_table"].assign(regime=regime)
-            for regime, result in policy_results.items()
-        ],
-        ignore_index=True,
+    """Evaluate the paired compression policy on both regimes."""
+    print("== paired compression-policy evaluation ==", flush=True)
+    primary = policy_analysis(samples, "prior_predictive")
+    other = policy_analysis(
+        samples, "posterior", locked_selections=primary["selections"]
     )
-    scope_table.to_csv(
-        analysis_dir / "policy_grid.csv", index=False, encoding="utf-8-sig"
+    policy_results = {"prior_predictive": primary, "posterior": other}
+    exports = {
+        "policy_grid.csv": "scope_table",
+        "policy_weekly.csv": "weekly_table",
+        "policy_season_table.csv": "season_table",
+        "policy_historical_grid.csv": "historical_scope_table",
+        "policy_historical_holdout.csv": "historical_holdout",
+    }
+    for filename, key in exports.items():
+        result = pd.concat(
+            [
+                table[key].assign(regime=regime)
+                for regime, table in policy_results.items()
+            ],
+            ignore_index=True,
+        )
+        _csv(analysis_dir / filename, result)
+    historical_comparison = []
+    save_assumptions = (
+        ("uniform_save", 0.0),
+        ("log3", float(np.log(3))),
+        ("review_lowest_judge", np.inf),
     )
-    pd.concat(
-        [
-            result["season_table"].assign(regime=regime)
-            for regime, result in policy_results.items()
-        ],
-        ignore_index=True,
-    ).to_csv(
-        analysis_dir / "policy_season_table.csv",
-        index=False,
-        encoding="utf-8-sig",
+    for label, gamma in save_assumptions:
+        analysis = (
+            primary
+            if gamma == 0.0
+            else policy_analysis(
+                samples,
+                "prior_predictive",
+                locked_selections=primary["selections"],
+                gamma=gamma,
+            )
+        )
+        historical_comparison.append(
+            analysis["historical_holdout"].assign(save_assumption=label)
+        )
+    _csv(
+        analysis_dir / "policy_save_sensitivity.csv",
+        pd.concat(historical_comparison, ignore_index=True),
+    )
+    _csv(
+        analysis_dir / "policy_finales.csv",
+        pd.concat(
+            [finale_policy(samples, regime) for regime in policy_results],
+            ignore_index=True,
+        ),
     )
     policy_selection = {
         regime: {
+            "selection_basis": (
+                "prior predictive samples from development seasons 1-21, "
+                "excluding the four case seasons"
+            ),
             "selections": {
-                str(tol): result["selections"][tol]
-                for tol in result["selections"]
+                str(tol): item for tol, item in result["selections"].items()
             },
             "holdout": result["holdout"],
+            "holdout_by_tolerance": {
+                str(tol): item
+                for tol, item in result["holdout_by_tolerance"].items()
+            },
         }
         for regime, result in policy_results.items()
     }
@@ -479,28 +504,36 @@ def _build_summary(
                 "Observed scores and results are facts; inferred votes are not."
             ),
             "temporal_outcome_validation": (
-                "Pre-update metrics evaluate elimination outcomes only, "
+                "Pre-update metrics evaluate elimination and finale outcomes, "
                 "not vote accuracy."
             ),
             "synthetic_calibration": (
-                "Known-truth simulations check implementation and scenario recovery, "
-                "not real-world audience validity."
+                "Known-truth simulations check implementation and scenario "
+                "recovery, not real-world audience validity."
             ),
             "structural_bounds": (
-                "LP/ILP ranges follow from the rules alone; several limits are "
-                "approached only in the strict-ordering limit."
+                "LP/ILP ranges follow from the rules alone; several limits "
+                "are approached only in the strict-ordering limit."
             ),
             "factor_associations": (
-                "Fan-channel coefficients decompose model-estimated support and are "
-                "conditional associations, not causal effects."
+                "Fan-channel coefficients decompose model-estimated support "
+                "and are conditional associations, not causal effects."
             ),
             "policy_analysis": (
-                "The nu-rule evaluation covers the defined technical, audience and "
-                "stability metrics; ratings or satisfaction need other data."
+                "The nu-rule evaluation covers the defined technical, "
+                "audience and stability metrics; ratings or satisfaction "
+                "need other data."
             ),
             "tentative_rules": (
-                "Season 33 regular weeks use a tentative direct-elimination "
-                "assumption; season 17's two-night finale is descriptive only."
+                "Season 33 regular weeks use tentative direct elimination. "
+                "Staged finales and Season 18 week 2 are descriptive "
+                "pending aligned windows."
+            ),
+            "event_windows": (
+                "Verified carryover windows and mixed events enter the "
+                "registered joint likelihoods; pending windows and excluded "
+                "special events remain descriptive and out of validation "
+                "denominators."
             ),
         },
     }
@@ -536,6 +569,16 @@ def run_research(
     rules = _run_rule_stage(
         inference.samples, inference.estimates, analysis_dir
     )
+    _, _, no_judge = infer(
+        panel,
+        events,
+        **{**inference.selected, "beta": 0.0},
+        draws=final_draws,
+        seed=INFERENCE_SEED,
+        keep_prior=keep_samples,
+        keep_posterior=keep_samples,
+        keep_estimates=False,
+    )
     factors = _run_factor_stage(
         panel,
         contestants,
@@ -545,6 +588,7 @@ def run_research(
         n_paths,
         factor_bootstrap,
         placement_bootstrap,
+        no_judge_samples=no_judge,
     )
     policy = _run_policy_stage(inference.samples, analysis_dir)
     summary = _build_summary(

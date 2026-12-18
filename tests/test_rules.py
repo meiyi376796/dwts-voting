@@ -1,7 +1,10 @@
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
+from dwts_voting.contexts import prepare_contexts
+from dwts_voting.likelihood import event_likelihood
 from dwts_voting.rules import (
     combined_scores,
     combine_percentage,
@@ -16,6 +19,8 @@ from dwts_voting.rules import (
     save_elimination_probability,
     season_policy,
 )
+
+from support import processed
 
 
 class DeterministicRuleTests(unittest.TestCase):
@@ -192,6 +197,24 @@ class ProbabilisticRuleTests(unittest.TestCase):
             self.assertAlmostEqual(
                 theoretical, (picked == i).mean(), delta=0.03
             )
+
+    def test_secondary_fan_tie_policy_governs_final_order(self):
+        data = processed()
+        context = next(
+            c
+            for c in prepare_contexts(data.panel, data.events)
+            if c.event_id == "S34-W11"
+        )
+        context = replace(
+            context,
+            judge_share=np.array([0.5, 0.3, 0.2]),
+            contestant_ids=["A", "B", "C"],
+            finale_order=(2, 1, 0),
+        )
+        probabilities = np.array([[0.2, 0.3, 0.5]])
+        np.testing.assert_equal(event_likelihood(context, probabilities), [1.0])
+        flipped = replace(context, finale_order=(0, 1, 2))
+        np.testing.assert_equal(event_likelihood(flipped, probabilities), [0.0])
 
     def test_bobby_bones_finale_rank_changes_champion(self):
         judges = [27, 30, 30, 28.5]

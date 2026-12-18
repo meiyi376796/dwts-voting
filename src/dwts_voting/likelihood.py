@@ -1,223 +1,227 @@
-"""Event likelihoods and pre-update predictive diagnostics."""
+"""Event likelihoods and exact pre-update predictive diagnostics."""
 
 from __future__ import annotations
 
+from collections import defaultdict
 from itertools import combinations
+from math import comb
 
 import numpy as np
 
 from .contexts import EventContext
 from .rules import (
+    TIE_TOL,
+    _boundary_blocks,
     champion_shares,
     combined_scores,
+    decision_scores,
     direct_marginals,
     direct_set_probability,
     finale_order_probability,
+    judge_loser_probability,
     random_event_probability,
-    rank_positions,
     save_elimination_probability,
 )
 
 
-def _deterministic_direct_mask(
-    context: EventContext, fan_shares: np.ndarray
+def event_scores(context: EventContext, shares: np.ndarray) -> np.ndarray:
+    """Apply the event's method and tie policy to combined scores."""
+    base = combined_scores(context.judge_share, shares, context.method)
+    return decision_scores(base, context.tie_policy, shares, context.judge_share)
+
+
+def mixed_event_probability(
+    scores: np.ndarray,
+    judge_z: np.ndarray,
+    order: tuple[int, int, int],
+    gamma: float,
 ) -> np.ndarray:
-    """Lexicographic tie policy (fan_first / judge_first): 0/1 likelihood."""
-    combined = combined_scores(context.judge_share, fan_shares, context.method)
-    m, n = combined.shape
-    if context.tie_policy == "fan_first":
-        secondary = fan_shares  # lower fan share is eliminated first
-    elif context.tie_policy == "judge_first":
-        secondary = np.broadcast_to(context.judge_share, (m, n))
-    else:
-        raise ValueError(f"Unknown tie policy: {context.tie_policy}")
-    # Worst = lowest combined; ties go to the lower fan/judge share.
-    order = np.lexsort((secondary, combined), axis=1)
-    return rank_positions(order) < context.k_eliminated
+    """Joint probability of the verified automatic exit, judges' exit and save."""
+    auto, judge_out, saved = order
+    trio = scores[:, list(order)]
+    auto_tie = np.abs(trio - trio.min(axis=1, keepdims=True)) <= TIE_TOL
+    auto_probability = auto_tie[:, 0] / auto_tie.sum(axis=1)
+    return (
+        direct_set_probability(scores, order, 3)
+        * auto_probability
+        * judge_loser_probability(judge_z[saved], judge_z[judge_out], gamma)
+    )
 
 
 def event_likelihood(
-    context: EventContext, fan_shares: np.ndarray, gamma: float = 0.0
+    context: EventContext,
+    fan_shares: np.ndarray,
+    gamma: float = 0.0,
+    scores: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Probability that the rules engine reproduces the observed event."""
+    """Probability of the history used for conditioning the latent votes."""
     fan_shares = np.atleast_2d(fan_shares)
-    m = fan_shares.shape[0]
     if not context.constrained:
-        return np.ones(m)
-    combined = combined_scores(context.judge_share, fan_shares, context.method)
-    if context.kind == "elimination":
-        if context.mode == "save":
-            return save_elimination_probability(
-                combined, context.judge_z, context.eliminated[0], gamma=gamma
-            )
-        if context.tie_policy == "uniform":
-            return direct_set_probability(
-                combined, context.eliminated, context.k_eliminated
-            )
-        mask = _deterministic_direct_mask(context, fan_shares)
-        observed = np.zeros(context.n, dtype=bool)
-        observed[list(context.eliminated)] = True
-        return (mask == observed[None, :]).all(axis=1).astype(float)
-    # finales: ordering likelihood (closed tie blocks give 1/prod(m!))
-    return finale_order_probability(combined, context.finale_order)
+        return np.ones(len(fan_shares))
+    if scores is None:
+        scores = event_scores(context, fan_shares)
+    if context.kind != "elimination":
+        return finale_order_probability(scores, context.finale_order)
+    if context.mode == "save":
+        return save_elimination_probability(
+            scores, context.judge_z, context.eliminated[0], gamma
+        )
+    if context.mode == "mixed":
+        return mixed_event_probability(
+            scores, context.judge_z, context.mixed_order, gamma
+        )
+    return direct_set_probability(scores, context.eliminated, context.k_eliminated)
 
 
-def danger_pair_membership(
-    context: EventContext, fan_shares: np.ndarray
+def _set_distribution(
+    scores: np.ndarray, context: EventContext, gamma: float
+) -> dict[tuple[int, ...], float]:
+    """Average multi-exit probabilities over unique boundary configurations."""
+    n = context.n
+    is_mixed = context.mode == "mixed"
+    k = 3 if is_mixed else context.k_eliminated
+    below, at = _boundary_blocks(scores, k, TIE_TOL)
+    if is_mixed:
+        minimum = np.abs(scores - scores.min(axis=1, keepdims=True)) <= TIE_TOL
+    else:
+        minimum = at
+    bits = 1 << np.arange(n, dtype=np.int64)
+    radix = 1 << n
+    encoded = (below @ bits) + (at @ bits) * radix + (minimum @ bits) * radix**2
+    patterns, counts = np.unique(encoded, return_counts=True)
+    probabilities: dict[tuple[int, ...], float] = defaultdict(float)
+    for pattern, count in zip(patterns, counts):
+        fixed = tuple(np.flatnonzero((int(pattern) % radix) & bits))
+        boundary = tuple(
+            np.flatnonzero(((int(pattern) // radix) % radix) & bits)
+        )
+        minima = set(np.flatnonzero((int(pattern) // radix**2) & bits))
+        slots = k - len(fixed)
+        probability = count / (len(scores) * comb(len(boundary), slots))
+        for tied_choice in combinations(boundary, slots):
+            selected = tuple(sorted((*fixed, *tied_choice)))
+            if not is_mixed:
+                probabilities[selected] += probability
+                continue
+            possible_auto = minima.intersection(selected)
+            for auto in possible_auto:
+                first, second = (i for i in selected if i != auto)
+                first_out = judge_loser_probability(
+                    context.judge_z[second], context.judge_z[first], gamma
+                )
+                weight = probability / len(possible_auto)
+                probabilities[tuple(sorted((auto, first)))] += (
+                    weight * float(first_out)
+                )
+                probabilities[tuple(sorted((auto, second)))] += (
+                    weight * float(1.0 - first_out)
+                )
+    return probabilities
+
+
+def _modal_hit(probabilities: np.ndarray, observed: int) -> float:
+    """Uniform credit across tied modal predictions."""
+    modal = probabilities >= probabilities.max() - 1e-12
+    return float(modal[observed] / modal.sum())
+
+
+def _set_hit(probabilities: dict, observed: tuple[int, ...]) -> float:
+    """Uniform credit across tied modal elimination sets."""
+    best = max(probabilities.values())
+    count = sum(value >= best - 1e-12 for value in probabilities.values())
+    return float((probabilities.get(observed, 0.0) >= best - 1e-12) / count)
+
+
+def _single_distribution(
+    context: EventContext, scores: np.ndarray, gamma: float
 ) -> np.ndarray:
-    """P(i in the danger pair | p) per proposal row, for the observed i."""
-    combined = combined_scores(
-        context.judge_share, np.atleast_2d(fan_shares), context.method
-    )
-    return 2.0 * save_elimination_probability(
-        combined, context.judge_z, context.eliminated[0], gamma=0.0
-    )
+    """Marginal exit probabilities for a single elimination event."""
+    if context.mode != "save":
+        return direct_marginals(scores, 1).mean(axis=0)
+    if gamma == 0.0:
+        return 0.5 * direct_marginals(scores, 2).mean(axis=0)
+    return np.array([
+        save_elimination_probability(scores, context.judge_z, i, gamma).mean()
+        for i in range(context.n)
+    ])
 
 
 def predictive_metrics(
-    context: EventContext, proposals: np.ndarray, gamma: float = 0.0
+    context: EventContext,
+    proposals: np.ndarray,
+    gamma: float = 0.0,
+    scores: np.ndarray | None = None,
 ) -> dict:
-    """Predictive diagnostics on the fixed pre-update proposal cloud."""
-    is_finale = context.kind in ("finale", "finale_staged")
-    random_probability = random_event_probability(
-        context.n,
-        context.k_eliminated,
-        context.season,
-        is_finale,
-        context.n if is_finale else 0,
-    )
-    out = {
-        "pred_probability": np.nan,
-        "pred_hit": np.nan,
-        "pred_nll": np.nan,
-        "danger_coverage": np.nan,
-        "winner_hit": np.nan,
-        "baseline_judge_probability": np.nan,
-        "baseline_judge_hit": np.nan,
-        "baseline_random_probability": random_probability,
-        "baseline_random_hit": (
-            1.0 / context.n if is_finale else random_probability
+    """Evaluate the complete observed elimination set or confirmed finale order."""
+    out = dict.fromkeys(
+        (
+            "pred_probability",
+            "pred_hit",
+            "pred_nll",
+            "danger_coverage",
+            "winner_hit",
+            "winner_probability",
+            "winner_nll",
+            "baseline_judge_probability",
+            "baseline_judge_hit",
+            "baseline_random_probability",
+            "baseline_random_hit",
+            "baseline_judge_winner_probability",
+            "baseline_random_winner_probability",
         ),
-    }
+        np.nan,
+    )
     if not context.in_validation:
         return out
     n = context.n
-    uniform = np.full((1, n), 1.0 / n)
-    if context.kind == "elimination":
-        k = context.k_eliminated
-        if k == 1:
-            combined = combined_scores(
-                context.judge_share, proposals, context.method
-            )
-            combined_u = combined_scores(
-                context.judge_share, uniform, context.method
-            )
-            if context.mode == "save":
-                marginals = np.column_stack(
-                    [
-                        save_elimination_probability(
-                            combined, context.judge_z, i, gamma=gamma
-                        )
-                        for i in range(n)
-                    ]
-                )
-                base = np.array(
-                    [
-                        save_elimination_probability(
-                            combined_u, context.judge_z, i, gamma=gamma
-                        )[0]
-                        for i in range(n)
-                    ]
-                )
-                coverage = danger_pair_membership(context, proposals).mean()
-                out["danger_coverage"] = float(coverage)
-            else:
-                if context.tie_policy == "uniform":
-                    marginals = direct_marginals(combined, 1)
-                    base = direct_marginals(combined_u, 1)[0]
-                else:
-                    marginals = _deterministic_direct_mask(
-                        context, proposals
-                    ).astype(float)
-                    base = _deterministic_direct_mask(
-                        context, uniform
-                    )[0].astype(float)
-            probabilities = marginals.mean(axis=0)
-            observed = context.eliminated[0]
-            out["pred_probability"] = float(probabilities[observed])
-            best = probabilities.max()
-            modal = np.flatnonzero(probabilities >= best - 1e-12)
-            out["pred_hit"] = (
-                float(1.0 / len(modal)) if observed in modal else 0.0
-            )
-            base_best = base.max()
-            base_modal = np.flatnonzero(base >= base_best - 1e-12)
-            out["baseline_judge_probability"] = float(base[observed])
-            out["baseline_judge_hit"] = (
-                float(1.0 / len(base_modal)) if observed in base_modal else 0.0
-            )
-        else:
-            subsets = list(combinations(range(n), k))
-            combined = combined_scores(
-                context.judge_share, proposals, context.method
-            )
-            combined_u = combined_scores(
-                context.judge_share, uniform, context.method
-            )
-            set_probs = np.zeros(len(subsets))
-            base_probs = np.zeros(len(subsets))
-            for s_idx, subset in enumerate(subsets):
-                set_probs[s_idx] = direct_set_probability(
-                    combined, subset, k
-                ).mean()
-                base_probs[s_idx] = direct_set_probability(
-                    combined_u, subset, k
-                )[0]
-            observed_set = tuple(sorted(context.eliminated))
-            o_idx = subsets.index(observed_set)
-            out["pred_probability"] = float(set_probs[o_idx])
-            best = set_probs.max()
-            modal = np.flatnonzero(set_probs >= best - 1e-12)
-            out["pred_hit"] = (
-                float(1.0 / len(modal)) if o_idx in modal else 0.0
-            )
-            out["baseline_judge_probability"] = float(base_probs[o_idx])
-            base_best = base_probs.max()
-            base_modal = np.flatnonzero(base_probs >= base_best - 1e-12)
-            out["baseline_judge_hit"] = (
-                float(1.0 / len(base_modal)) if o_idx in base_modal else 0.0
-            )
-    else:  # finales (verified)
-        combined = combined_scores(
-            context.judge_share, proposals, context.method
-        )
-        probability = finale_order_probability(
-            combined, context.finale_order
-        ).mean()
-        out["pred_probability"] = float(probability)
-        champions = champion_shares(combined)
-        actual = context.finale_order[0]
-        best = champions.max()
-        modal = np.flatnonzero(champions >= best - 1e-12)
-        out["winner_hit"] = (
-            float(1.0 / len(modal)) if actual in modal else 0.0
-        )
-        out["pred_hit"] = out["winner_hit"]
-        combined_u = combined_scores(context.judge_share, uniform, context.method)
-        base_order = finale_order_probability(
-            combined_u, context.finale_order
-        )[0]
-        out["baseline_judge_probability"] = float(base_order)
-        base_champions = champion_shares(combined_u)
-        base_best = base_champions.max()
-        base_modal = np.flatnonzero(base_champions >= base_best - 1e-12)
-        out["baseline_judge_hit"] = (
-            float(1.0 / len(base_modal)) if actual in base_modal else 0.0
-        )
-    probability = out["pred_probability"]
-    out["pred_nll"] = (
-        -np.log(max(probability, 1e-12))
-        if np.isfinite(probability)
-        else np.nan
+    finale = context.kind in ("finale", "finale_staged")
+    random_probability = random_event_probability(
+        n, context.k_eliminated, finale, n if finale else 0
     )
+    out["baseline_random_probability"] = float(random_probability)
+    out["baseline_random_hit"] = float(1 / n if finale else random_probability)
+    if scores is None:
+        scores = event_scores(context, proposals)
+    uniform = np.full((1, n), 1 / n)
+    judge_scores = event_scores(context, uniform)
+
+    if finale:
+        observed = context.finale_order[0]
+        champions = champion_shares(scores)
+        judge_champions = champion_shares(judge_scores)
+        out["pred_probability"] = float(
+            finale_order_probability(scores, context.finale_order).mean()
+        )
+        out["baseline_judge_probability"] = float(
+            finale_order_probability(judge_scores, context.finale_order)[0]
+        )
+        out["winner_probability"] = float(champions[observed])
+        out["winner_nll"] = float(-np.log(max(champions[observed], 1e-12)))
+        out["pred_hit"] = out["winner_hit"] = _modal_hit(champions, observed)
+        out["baseline_judge_hit"] = _modal_hit(judge_champions, observed)
+        out["baseline_judge_winner_probability"] = float(judge_champions[observed])
+        out["baseline_random_winner_probability"] = 1.0 / n
+    elif context.k_eliminated == 1:
+        observed = context.eliminated[0]
+        probabilities = _single_distribution(context, scores, gamma)
+        judge_probabilities = _single_distribution(context, judge_scores, gamma)
+        out["pred_probability"] = float(probabilities[observed])
+        out["pred_hit"] = _modal_hit(probabilities, observed)
+        out["baseline_judge_probability"] = float(judge_probabilities[observed])
+        out["baseline_judge_hit"] = _modal_hit(judge_probabilities, observed)
+        if context.mode == "save":
+            out["danger_coverage"] = float(
+                direct_marginals(scores, 2)[:, observed].mean()
+            )
+    else:
+        observed_set = tuple(sorted(context.eliminated))
+        probabilities = _set_distribution(scores, context, gamma)
+        judge_probabilities = _set_distribution(judge_scores, context, gamma)
+        out["pred_probability"] = float(probabilities.get(observed_set, 0.0))
+        out["pred_hit"] = _set_hit(probabilities, observed_set)
+        out["baseline_judge_probability"] = float(
+            judge_probabilities.get(observed_set, 0.0)
+        )
+        out["baseline_judge_hit"] = _set_hit(judge_probabilities, observed_set)
+    out["pred_nll"] = float(-np.log(max(out["pred_probability"], 1e-12)))
     return out

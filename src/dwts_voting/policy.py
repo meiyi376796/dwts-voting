@@ -1,4 +1,4 @@
-"""Vote-gap compression policy evaluation."""
+"""Paired evaluation of vote compression and historical rule baselines."""
 
 from __future__ import annotations
 
@@ -8,42 +8,52 @@ import pandas as pd
 from .contexts import EventContext, WeekSamples
 from .counterfactual import (
     CASE_SEASONS,
+    RULES,
     channel_alignment,
     controlled_transfers,
     regime_probabilities,
+    rule_mask,
 )
-from .rules import combined_scores, sample_direct
+from .rules import (
+    champion_shares,
+    combined_scores,
+    decision_scores,
+    fan_ranks,
+)
 from .statistics import season_bootstrap_ci
 
 NU_GRID = (0.6, 0.8, 0.9, 1.0)
 TOLERANCES = (0.0, 0.02, 0.05)
+METRICS = ("alignment_judge", "alignment_fan", "phi_fan", "phi_judge")
 
 
 def compressed_shares(fan_shares: np.ndarray, nu: float) -> np.ndarray:
-    """p~_i = p_i^nu / sum p^nu; nu = 1 is the identity."""
+    """Power-compress relative vote differences and keep the simplex."""
     fan_shares = np.atleast_2d(np.asarray(fan_shares, dtype=float))
     if nu <= 0:
         raise ValueError("nu must be positive")
+    if nu == 1.0:
+        return fan_shares
     powered = np.power(fan_shares, nu)
     return powered / powered.sum(axis=1, keepdims=True)
 
 
-def _rule_outcomes(
-    context: EventContext,
-    fan_shares: np.ndarray,
-    nu: float,
+def _outcome(
+    label: float | str,
+    judge: np.ndarray,
+    fans: np.ndarray,
     u_tie: np.ndarray,
+    u_choice: np.ndarray,
+    gamma: float,
 ) -> np.ndarray:
-    """Eliminated masks under the nu-rule (direct, fan-first ties)."""
-    compressed = compressed_shares(fan_shares, nu)
-    combined = combined_scores(context.judge_share, compressed, "percentage")
-    return sample_direct(
-        combined,
-        context.k_eliminated,
-        "fan_first",
-        compressed,
-        context.judge_share,
-        u_tie,
+    """Elimination mask for one policy label on common uniforms."""
+    if isinstance(label, str):
+        method, mode = RULES[label]
+    else:
+        method, mode = "percentage", "direct"
+        fans = compressed_shares(fans, label)
+    return rule_mask(
+        judge, fans, method, mode, 1, "fan_first", gamma, u_tie, u_choice
     )
 
 
@@ -54,76 +64,80 @@ def evaluate_policy_grid(
     delta: float = 0.01,
     n_replicates: int = 1200,
     seed: int = 202640,
+    gamma: float = 0.0,
+    include_historical: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Evaluate alignment and flip metrics for every nu, per event and per season."""
-    rng = np.random.default_rng(seed)
+    """Evaluate every candidate on common single-exit weeks and paired transfers."""
+    labels = (*nu_grid, *RULES) if include_historical else nu_grid
     rows = []
     for _, sample in sorted(samples.items()):
         context = sample.context
-        if context.kind != "elimination" or not context.in_validation:
+        if (
+            context.kind != "elimination"
+            or not context.in_validation
+            or context.k_eliminated != 1
+        ):
             continue
-        fan_shares = regime_probabilities(sample, regime)
-        m, n = fan_shares.shape
+        rng = np.random.default_rng([seed, context.season, context.week])
+        fans = regime_probabilities(sample, regime)
+        m, n = fans.shape
+        j = context.judge_share
+        judge = np.broadcast_to(j, (m, n))
         u_tie = rng.random((m, n))
-        judge = np.broadcast_to(context.judge_share, (m, n))
+        u_choice = rng.random(m)
+        indices, base_fans, move, effective = controlled_transfers(
+            fans, j, delta, n_replicates, rng
+        )
+        perturbed_tie = u_tie[indices]
+        perturbed_choice = u_choice[indices]
         row = {
             "season": context.season,
             "week": context.week,
             "event_id": context.event_id,
             "k_eliminated": context.k_eliminated,
             "n_scenarios": m,
+            "n_transfer_draws": len(indices),
+            "mean_transfer": float(effective.mean()),
         }
-        for nu in nu_grid:
-            outcomes = _rule_outcomes(context, fan_shares, nu, u_tie)
-            row[f"alignment_judge::{nu}"] = np.nanmean(
-                channel_alignment(judge, outcomes)
+        for label in labels:
+            base = _outcome(label, j, fans, u_tie, u_choice, gamma)
+            moved_fan = _outcome(
+                label, j, base_fans + move, perturbed_tie, perturbed_choice, gamma
             )
-            row[f"alignment_fan::{nu}"] = np.nanmean(
-                channel_alignment(fan_shares, outcomes)
+            moved_judge = _outcome(
+                label,
+                judge[indices] + move,
+                base_fans,
+                perturbed_tie,
+                perturbed_choice,
+                gamma,
             )
-            if context.k_eliminated == 1:
-                base_index, fans, move, _ = controlled_transfers(
-                    fan_shares, context.judge_share, delta, n_replicates, rng
-                )
-                take = len(fans)
-                u_rep = rng.random((take, n))
-                base = _rule_outcomes(context, fans, nu, u_rep)
-                flipped_fan = _rule_outcomes(context, fans + move, nu, u_rep)
-                judge_moved = judge[base_index] + move
-                compressed = compressed_shares(fans, nu)
-                combined_j = combined_scores(judge_moved, compressed, "percentage")
-                flipped_judge = sample_direct(
-                    combined_j,
-                    1,
-                    "fan_first",
-                    compressed,
-                    judge_moved,
-                    u_rep,
-                )
-                row[f"phi_fan::{nu}"] = float(
-                    np.mean((flipped_fan != base).any(axis=1))
-                )
-                row[f"phi_judge::{nu}"] = float(
-                    np.mean((flipped_judge != base).any(axis=1))
-                )
+            row.update({
+                f"alignment_judge::{label}": float(
+                    channel_alignment(judge, base).mean()
+                ),
+                f"alignment_fan::{label}": float(
+                    channel_alignment(fans, base).mean()
+                ),
+                f"phi_fan::{label}": float(
+                    np.mean((moved_fan != base[indices]).any(axis=1))
+                ),
+                f"phi_judge::{label}": float(
+                    np.mean((moved_judge != base[indices]).any(axis=1))
+                ),
+            })
         rows.append(row)
     weekly = pd.DataFrame(rows)
-    season_rows = []
-    metric_columns = [
-        c
-        for c in weekly.columns
-        if c.startswith(("alignment_", "phi_"))
-    ]
-    for season, group in weekly.groupby("season"):
-        record = {"season": season, "n_events": len(group)}
-        for column in metric_columns:
-            record[column] = group[column].mean()
-        season_rows.append(record)
-    return weekly, pd.DataFrame(season_rows)
+    columns = [column for column in weekly if "::" in column]
+    if weekly.empty:
+        return weekly, pd.DataFrame(columns=["season", "n_events"])
+    means = weekly.groupby("season")[columns].mean()
+    means.insert(0, "n_events", weekly.groupby("season").size())
+    return weekly, means.reset_index()
 
 
 def _scope_mask(seasons: pd.Series, scope: str) -> pd.Series:
-    """Season mask for one evaluation scope."""
+    """Season mask for one policy evaluation scope."""
     if scope == "development":
         return seasons.between(1, 21) & ~seasons.isin(CASE_SEASONS)
     if scope == "holdout":
@@ -134,108 +148,89 @@ def _scope_mask(seasons: pd.Series, scope: str) -> pd.Series:
 
 
 def _summaries(season_table: pd.DataFrame, scope: str) -> pd.DataFrame:
-    """Mean metrics per nu within one evaluation scope."""
+    """Mean metrics per policy label within one evaluation scope."""
     subset = season_table[_scope_mask(season_table.season, scope)]
-    rows = []
-    nu_columns = {
-        column.split("::")[1]
-        for column in season_table.columns
-        if "::" in column
+    labels = {
+        column.split("::")[1] for column in season_table if "::" in column
     }
-    for nu in sorted(nu_columns, key=float):
-        record = {"scope": scope, "nu": float(nu), "n_seasons": len(subset)}
-        for prefix in ["alignment_judge", "alignment_fan", "phi_fan", "phi_judge"]:
-            column = f"{prefix}::{nu}"
-            record[prefix] = subset[column].mean() if column in subset else np.nan
-        record["phi_mean"] = np.nanmean([record["phi_fan"], record["phi_judge"]])
-        rows.append(record)
+    rows = []
+    for label in sorted(
+        labels,
+        key=lambda item: (
+            item in RULES,
+            float(item) if item not in RULES else item,
+        ),
+    ):
+        row = {
+            "scope": scope,
+            "nu": float(label) if label not in RULES else np.nan,
+            "rule": label if label in RULES else "vote_compression",
+            "n_seasons": int(len(subset)),
+            "n_events": int(subset.n_events.sum()),
+        }
+        row.update({key: subset[f"{key}::{label}"].mean() for key in METRICS})
+        row["phi_mean"] = 0.5 * (row["phi_fan"] + row["phi_judge"])
+        rows.append(row)
     return pd.DataFrame(rows)
 
 
-def select_nu(
-    season_table: pd.DataFrame,
-    tolerance: float = 0.02,
-) -> dict:
-    """Select nu on development seasons with a fixed tolerance."""
-    dev = _summaries(season_table, "development").set_index("nu")
+def select_nu(season_table: pd.DataFrame, tolerance: float = 0.02) -> dict:
+    """Select an exponent from pre-outcome development observations."""
+    dev = _summaries(season_table, "development").dropna(subset="nu")
+    dev = dev.set_index("nu")
     if 1.0 not in dev.index:
         raise ValueError("nu = 1 baseline missing from the grid")
-    baseline_fan = dev.loc[1.0, "alignment_fan"]
-    baseline_phi = dev.loc[1.0, "phi_mean"]
     feasible = dev[
-        (dev.alignment_fan >= baseline_fan - tolerance - 1e-12)
-        & (dev.phi_mean <= baseline_phi + tolerance + 1e-12)
+        (dev.alignment_fan >= dev.loc[1.0, "alignment_fan"] - tolerance - 1e-12)
+        & (dev.phi_mean <= dev.loc[1.0, "phi_mean"] + tolerance + 1e-12)
     ]
-    if not len(feasible):
-        return {
-            "nu_star": 1.0,
-            "feasible_grid": [],
-            "tolerance": tolerance,
-            "reason": "no candidate passed; keep the equal-weight baseline",
-        }
     best = feasible.alignment_judge.max()
-    nu_star = float(max(feasible.index[feasible.alignment_judge >= best - 1e-12]))
+    chosen = feasible.index[feasible.alignment_judge >= best - 1e-12]
+    nu_star = float(max(chosen, default=1.0))
     return {
         "nu_star": nu_star,
-        "feasible_grid": sorted(float(v) for v in feasible.index),
         "tolerance": tolerance,
-        "development_alignment_judge": {
-            float(k): float(v) for k, v in dev.alignment_judge.items()
-        },
-        "development_alignment_fan": {
-            float(k): float(v) for k, v in dev.alignment_fan.items()
-        },
-        "development_phi_mean": {
-            float(k): float(v) for k, v in dev.phi_mean.items()
-        },
+        "feasible_grid": sorted(float(value) for value in feasible.index),
+        "development_alignment_judge": dev.alignment_judge.to_dict(),
+        "development_alignment_fan": dev.alignment_fan.to_dict(),
+        "development_phi_mean": dev.phi_mean.to_dict(),
     }
 
 
 def holdout_evaluation(
     season_table: pd.DataFrame,
-    nu_star: float,
+    nu_star: float | str,
     tolerance: float = 0.02,
     n_bootstrap: int = 2000,
     seed: int = 202641,
 ) -> dict:
-    """Evaluate the locked nu on holdout seasons 22-34."""
+    """Compare one fixed rule with uncompressed percentages on paired seasons."""
     rng = np.random.default_rng(seed)
-    holdout = season_table[_scope_mask(season_table.season, "holdout")].copy()
-    delta_judge = (
-        holdout[f"alignment_judge::{nu_star}"] - holdout["alignment_judge::1.0"]
-    ).to_numpy()
-    delta_fan = (
-        holdout[f"alignment_fan::{nu_star}"] - holdout["alignment_fan::1.0"]
-    ).to_numpy()
-    phi_star = holdout[[f"phi_fan::{nu_star}", f"phi_judge::{nu_star}"]].mean(
-        axis=1, skipna=True
-    )
-    phi_base = holdout[["phi_fan::1.0", "phi_judge::1.0"]].mean(
-        axis=1, skipna=True
-    )
-    delta_phi = (phi_star - phi_base).to_numpy()
-
+    holdout = season_table[_scope_mask(season_table.season, "holdout")]
+    differences = {
+        key: (holdout[f"{key}::{nu_star}"] - holdout[f"{key}::1.0"]).to_numpy()
+        for key in METRICS
+    }
+    differences["phi_mean"] = (differences["phi_fan"] + differences["phi_judge"]) / 2
     judge_ci = season_bootstrap_ci(
-        delta_judge[np.isfinite(delta_judge)], n_bootstrap, rng
+        differences["alignment_judge"], n_bootstrap, rng
     )
-    adopt = bool(
-        np.isfinite(judge_ci[0])
-        and judge_ci[0] > 0
-        and np.nanmean(delta_fan) >= -tolerance
-        and np.nanmean(delta_phi) <= tolerance
-    )
+    delta_fan = float(differences["alignment_fan"].mean())
+    delta_phi = float(differences["phi_mean"].mean())
     return {
         "nu_star": nu_star,
         "tolerance": tolerance,
-        "n_holdout_seasons": int(holdout.season.nunique()),
-        "delta_alignment_judge": float(np.nanmean(delta_judge)),
+        "n_holdout_seasons": int(len(holdout)),
+        "n_holdout_events": int(holdout.n_events.sum()),
+        "delta_alignment_judge": float(differences["alignment_judge"].mean()),
         "delta_alignment_judge_ci": judge_ci,
-        "delta_alignment_fan": float(np.nanmean(delta_fan)),
-        "delta_phi_mean": float(np.nanmean(delta_phi)),
-        "adopt": adopt,
-        "decision_rule": (
-            "Adopt iff holdout delta judge-alignment bootstrap CI lower bound "
-            "> 0 and fan-alignment drop and flip-rate rise stay within tolerance."
+        "delta_alignment_fan": delta_fan,
+        "delta_phi_mean": delta_phi,
+        "adopt": bool(
+            np.isfinite(judge_ci[0])
+            and judge_ci[0] > 0
+            and delta_fan >= -tolerance
+            and delta_phi <= tolerance
         ),
     }
 
@@ -246,26 +241,86 @@ def policy_analysis(
     nu_grid: tuple[float, ...] = NU_GRID,
     tolerances: tuple[float, ...] = TOLERANCES,
     seed: int = 202640,
+    locked_selections: dict | None = None,
+    gamma: float = 0.0,
+    include_historical: bool = True,
 ) -> dict:
-    """Run the full compression-policy evaluation."""
-    _, season_table = evaluate_policy_grid(
-        samples, regime=regime, nu_grid=nu_grid, seed=seed
+    """Lock the primary development choice and compare it on holdout and cases."""
+    weekly, season_table = evaluate_policy_grid(
+        samples,
+        regime=regime,
+        nu_grid=nu_grid,
+        seed=seed,
+        gamma=gamma,
+        include_historical=include_historical,
     )
-    scope_tables = pd.concat(
+    summaries = pd.concat(
         [
             _summaries(season_table, scope)
-            for scope in ["development", "holdout", "cases", "all"]
+            for scope in ("development", "holdout", "cases", "all")
         ],
         ignore_index=True,
     )
-    selections = {tol: select_nu(season_table, tol) for tol in tolerances}
-    main = selections.get(0.02) or selections[tolerances[0]]
-    evaluation = holdout_evaluation(
-        season_table, main["nu_star"], tolerance=0.02
-    )
-    return {
-        "season_table": season_table,
-        "scope_table": scope_tables,
-        "selections": selections,
-        "holdout": evaluation,
+    selections = locked_selections
+    if selections is None:
+        selections = {tol: select_nu(season_table, tol) for tol in tolerances}
+    by_tolerance = {
+        float(tol): holdout_evaluation(season_table, item["nu_star"], float(tol))
+        for tol, item in selections.items()
     }
+    return {
+        "weekly_table": weekly,
+        "season_table": season_table,
+        "scope_table": summaries[summaries.rule.eq("vote_compression")],
+        "historical_scope_table": summaries[
+            ~summaries.rule.eq("vote_compression")
+        ],
+        "selections": selections,
+        "holdout_by_tolerance": by_tolerance,
+        "holdout": (
+            by_tolerance[0.02]
+            if 0.02 in by_tolerance
+            else next(iter(by_tolerance.values()))
+        ),
+        "historical_holdout": pd.DataFrame(
+            [holdout_evaluation(season_table, label) for label in RULES]
+            if include_historical
+            else []
+        ),
+    }
+
+
+def finale_policy(
+    samples: dict[tuple[int, int], WeekSamples],
+    regime: str,
+    nu_grid: tuple[float, ...] = NU_GRID,
+) -> pd.DataFrame:
+    """Evaluate compression on verified finalist lineups, with fan-first ties."""
+    rows = []
+    for sample in samples.values():
+        context: EventContext = sample.context
+        if not sample.finale or not context.in_validation:
+            continue
+        fans = regime_probabilities(sample, regime)
+        champion = context.finale_order[0]
+        for nu in nu_grid:
+            compressed = compressed_shares(fans, nu)
+            scores = decision_scores(
+                combined_scores(context.judge_share, compressed, "percentage"),
+                "fan_first",
+                compressed,
+                context.judge_share,
+            )
+            rows.append(
+                dict(
+                    season=context.season,
+                    week=context.week,
+                    event_id=context.event_id,
+                    winner=context.names[champion],
+                    nu=nu,
+                    regime=regime,
+                    champion_probability=champion_shares(scores)[champion],
+                    actual_champion_mean_rank=fan_ranks(scores)[:, champion].mean(),
+                )
+            )
+    return pd.DataFrame(rows)

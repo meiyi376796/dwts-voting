@@ -1,9 +1,12 @@
 import unittest
 
 import numpy as np
+import pandas as pd
 
+from dwts_voting.contexts import WeekSamples
 from dwts_voting.policy import (
     compressed_shares,
+    evaluate_policy_grid,
     holdout_evaluation,
     policy_analysis,
     select_nu,
@@ -63,8 +66,34 @@ class PolicySelectionTests(unittest.TestCase):
         evaluation = holdout_evaluation(
             self.result["season_table"], 0.8, n_bootstrap=200
         )
-        self.assertIn("delta_alignment_judge_ci", evaluation)
+        low, high = evaluation["delta_alignment_judge_ci"]
+        self.assertLessEqual(low, high)
+        self.assertEqual(evaluation["nu_star"], 0.8)
+        self.assertIsInstance(evaluation["adopt"], bool)
         self.assertGreater(evaluation["n_holdout_seasons"], 5)
+        self.assertGreater(evaluation["n_holdout_events"], 0)
+        for key in (
+            "delta_alignment_judge",
+            "delta_alignment_fan",
+            "delta_phi_mean",
+        ):
+            self.assertTrue(np.isfinite(evaluation[key]))
+
+    def test_policy_grid_order_uses_identical_transfers(self):
+        context = self.samples[(22, 3)].context
+        probabilities = np.random.default_rng(97).dirichlet(
+            50 * context.judge_share, size=350
+        )
+        samples = {(22, 3): WeekSamples(context, probabilities, probabilities)}
+        first, _ = evaluate_policy_grid(
+            samples, nu_grid=(0.6, 0.8, 0.9, 1.0)
+        )
+        second, _ = evaluate_policy_grid(
+            samples, nu_grid=(1.0, 0.9, 0.8, 0.6)
+        )
+        pd.testing.assert_frame_equal(
+            first.sort_index(axis=1), second.sort_index(axis=1)
+        )
 
     def test_case_seasons_excluded_from_scopes(self):
         dev = self.result["scope_table"]

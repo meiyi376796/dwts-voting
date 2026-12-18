@@ -9,7 +9,7 @@ from dwts_voting.feasibility import (
     rank_share_bounds,
     static_rank_baseline,
 )
-from dwts_voting.likelihood import event_likelihood
+from dwts_voting.likelihood import event_likelihood, mixed_event_probability
 from dwts_voting.rules import fan_ranks
 
 from support import processed
@@ -58,6 +58,32 @@ class PercentageBoundTests(unittest.TestCase):
         self.assertGreater(len(good), 100)
         self.assertTrue((good >= bounds.lower[None, :] - 1e-6).all())
         self.assertTrue((good <= bounds.upper[None, :] + 1e-6).all())
+
+    def test_percentage_mixed_requires_bottom_three_not_bottom_two(self):
+        context = _context("S09-W06")
+        self.assertEqual(context.method, "percentage")
+        self.assertEqual(context.mode, "mixed")
+        self.assertEqual(
+            tuple(context.names[i] for i in context.mixed_order),
+            ("Melissa Joan Hart", "Louie Vito", "Michael Irvin"),
+        )
+        judge = np.full(4, 0.25)
+        probabilities = np.array([0.05, 0.4, 0.1, 0.45])
+        # Judges' exit need not have the second-lowest combined share.
+        order = (0, 1, 2)
+        probability = mixed_event_probability(
+            (probabilities + judge)[None, :], np.zeros(4), order, 0.0
+        )[0]
+        self.assertGreater(probability, 0)
+        bounds = percentage_share_bounds(judge, (0, 1), order)
+        self.assertTrue(bounds.feasible)
+        self.assertTrue(np.all(probabilities >= bounds.lower - 1e-10))
+        self.assertTrue(np.all(probabilities <= bounds.upper + 1e-10))
+        self.assertGreater(
+            probabilities[1], percentage_share_bounds(judge, (0, 1)).upper[1]
+        )
+        point = max_entropy_point(judge, (0, 1), order)
+        np.testing.assert_allclose(point, np.full(4, 0.25), atol=1e-7)
 
 
 class RankBoundTests(unittest.TestCase):

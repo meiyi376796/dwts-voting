@@ -2,6 +2,7 @@ import unittest
 
 import numpy as np
 
+from dwts_voting.contexts import WeekSamples
 from dwts_voting.counterfactual import (
     channel_alignment,
     compare_rules,
@@ -59,6 +60,13 @@ class CounterfactualTests(unittest.TestCase):
         jerry = summary.set_index("celebrity_name").loc["Jerry Rice"]
         self.assertEqual(int(jerry["judge_last_weeks_including_ties"]), 3)
         self.assertEqual(int(jerry["judge_last_weeks_unique"]), 2)
+
+    def test_descriptive_finales_are_out_of_rule_comparison(self):
+        sample = self.samples[(17, 11)]
+        cloud = np.full((3, sample.context.n), 1 / sample.context.n)
+        samples = {(17, 11): WeekSamples(sample.context, cloud, cloud)}
+        result = finale_rule_comparison(samples)
+        self.assertTrue(result.empty)
 
     def test_bobby_bones_rank_finale_loses_championship(self):
         finales = finale_rule_comparison(

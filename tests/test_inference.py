@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,7 +8,13 @@ import pandas as pd
 
 from dwts_voting.contexts import prepare_contexts
 from dwts_voting.filter import infer, map_parent
-from dwts_voting.likelihood import _deterministic_direct_mask, event_likelihood
+from dwts_voting.likelihood import (
+    _set_distribution,
+    event_likelihood,
+    event_scores,
+    mixed_event_probability,
+    predictive_metrics,
+)
 from dwts_voting.validation import (
     historical_consistency,
     tune_hyperparameters,
@@ -15,6 +22,9 @@ from dwts_voting.validation import (
 )
 from dwts_voting.rules import (
     combined_scores,
+    direct_marginals,
+    fan_ranks,
+    random_event_probability,
     sample_direct,
     save_elimination_probability,
 )
@@ -105,11 +115,46 @@ class LikelihoodTests(unittest.TestCase):
                 k_eliminated=1,
                 tie_policy=policy,
             )
-            deterministic = _deterministic_direct_mask(context, fans)
+            deterministic = direct_marginals(event_scores(context, fans), 1)
             sampled = sample_direct(
                 combined, 1, policy, fans, judge, uniforms
             )
             np.testing.assert_array_equal(deterministic, sampled)
+
+    def test_equal_votes_average_ties_and_judge_baseline_is_id_invariant(self):
+        context = self._context("S34-W03")
+        probabilities = np.full((1, context.n), 1 / context.n)
+        np.testing.assert_allclose(fan_ranks(probabilities), (context.n + 1) / 2)
+        first = predictive_metrics(context, probabilities)
+        self.assertAlmostEqual(first["baseline_judge_hit"], 0.5)
+        permutation = np.arange(context.n - 1, -1, -1)
+        flipped = replace(
+            context,
+            contestant_ids=list(reversed(context.contestant_ids)),
+            judge_share=context.judge_share[permutation],
+            judge_z=context.judge_z[permutation],
+            eliminated=tuple(context.n - 1 - i for i in context.eliminated),
+        )
+        self.assertEqual(
+            first, predictive_metrics(flipped, probabilities[:, permutation])
+        )
+
+    def test_verified_mixed_event_joint_rule_and_random_baseline(self):
+        context = self._context("S30-W04")
+        self.assertEqual(context.mode, "mixed")
+        self.assertEqual(
+            tuple(context.names[i] for i in context.mixed_order),
+            ("Brian Austin Green", "Matt James", "Kenya Moore"),
+        )
+        result = mixed_event_probability(
+            np.array([[0.0, 2.0, 1.0, 3.0]]), np.zeros(4), (0, 1, 2), 0.0
+        )
+        np.testing.assert_allclose(result, [0.5])
+        self.assertEqual(random_event_probability(13, 2, False, 0), 1 / 78)
+        score = np.zeros((1, context.n))
+        self.assertAlmostEqual(
+            sum(_set_distribution(score, context, 0.0).values()), 1.0
+        )
 
 
 class FilterTests(unittest.TestCase):
@@ -134,7 +179,10 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(consistency["consistency_rate"], 1.0)
 
     def test_predictive_probabilities_valid(self):
-        elim = self.weekly[self.weekly.kind.eq("elimination")]
+        validated = self.weekly.in_validation
+        elim = self.weekly[self.weekly.kind.eq("elimination") & validated]
+        unvalidated = self.weekly.loc[~validated, "pred_probability"]
+        self.assertTrue(unvalidated.isna().all())
         self.assertTrue((elim.pred_probability >= 0).all())
         self.assertTrue((elim.pred_probability <= 1).all())
         self.assertTrue((elim.pred_nll >= 0).all())
@@ -147,8 +195,9 @@ class FilterTests(unittest.TestCase):
         self.assertTrue((table.n_events > 0).all())
 
     def test_finale_random_hit_uses_winner_baseline(self):
+        valid = self.weekly.in_validation
         finale = self.weekly[
-            self.weekly.kind.isin(["finale", "finale_staged"])
+            self.weekly.kind.isin(["finale", "finale_staged"]) & valid
         ]
         np.testing.assert_allclose(
             finale.baseline_random_hit, 1.0 / finale.n_active
@@ -186,6 +235,9 @@ class FilterTests(unittest.TestCase):
             judge_share=np.array([0.5, 0.5]),
             k_eliminated=1,
             score_weeks="1",
+            vote_weeks="1",
+            vote_scope="weekly",
+            evidence_status="contest_schema",
         )
 
     def test_filter_retries_empty_initial_cloud(self):
@@ -269,6 +321,64 @@ class FilterTests(unittest.TestCase):
         np.testing.assert_allclose(
             merged.fan_share, merged.fan_share_2, atol=1e-12
         )
+
+    def test_current_outcome_cannot_change_exported_forecast_particles(self):
+        data = processed()
+        context = next(
+            c
+            for c in prepare_contexts(data.panel, data.events)
+            if c.event_id == "S22-W02"
+        )
+        context = replace(
+            context, in_validation=True, likelihood_one=False
+        )
+        args = dict(
+            beta=1.2,
+            rho=0.9,
+            kappa=100,
+            draws=700,
+            seed=202602,
+            keep_prior=500,
+        )
+        low = replace(
+            context, eliminated=(int(context.judge_share.argmin()),)
+        )
+        high = replace(
+            context, eliminated=(int(context.judge_share.argmax()),)
+        )
+        e1, w1, s1 = infer(data.panel, data.events, contexts=[low], **args)
+        e2, w2, s2 = infer(data.panel, data.events, contexts=[high], **args)
+        self.assertNotEqual(
+            w1.extra_batches.iloc[0], w2.extra_batches.iloc[0]
+        )
+        np.testing.assert_array_equal(
+            e1.prior_share.to_numpy(), e2.prior_share.to_numpy()
+        )
+        np.testing.assert_array_equal(s1[(22, 2)].prior, s2[(22, 2)].prior)
+
+    def test_export_option_does_not_change_filtering(self):
+        data = processed()
+        contexts = [
+            c
+            for c in prepare_contexts(data.panel, data.events)
+            if c.season == 22
+        ]
+        args = dict(
+            beta=1.2,
+            rho=0.5,
+            kappa=50,
+            draws=500,
+            seed=202602,
+            contexts=contexts,
+        )
+        e1, w1, _ = infer(
+            pd.DataFrame(), pd.DataFrame(), keep_samples=True, **args
+        )
+        e2, w2, _ = infer(
+            pd.DataFrame(), pd.DataFrame(), keep_samples=False, **args
+        )
+        pd.testing.assert_frame_equal(e1, e2)
+        pd.testing.assert_frame_equal(w1, w2)
 
 
 class HyperparameterTuningTests(unittest.TestCase):

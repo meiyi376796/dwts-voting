@@ -13,7 +13,7 @@ from typing import Literal
 
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy.special import gammaln
+from scipy.special import expit, gammaln
 from scipy.stats import rankdata
 
 Method = Literal["percentage", "rank"]
@@ -190,10 +190,15 @@ def rank_positions(order: np.ndarray) -> np.ndarray:
 
 
 def fan_ranks(probabilities: np.ndarray) -> np.ndarray:
-    """Ordinal fan ranks per row for continuous draws (1 is best, no ties)."""
+    """Descending ranks, averaging exact ties without sorting tied IDs."""
     probabilities = np.atleast_2d(probabilities)
     order = np.argsort(-probabilities, axis=1)
-    return (rank_positions(order) + 1).astype(np.int16)
+    sorted_shares = np.take_along_axis(probabilities, order, axis=1)
+    tied = (sorted_shares[:, 1:] == sorted_shares[:, :-1]).any(axis=1)
+    ranks = (rank_positions(order) + 1).astype(float)
+    if tied.any():
+        ranks[tied] = rankdata(-probabilities[tied], method="average", axis=1)
+    return ranks
 
 
 def combined_scores(
@@ -213,7 +218,7 @@ def combined_scores(
         return 0.5 * judge_share + 0.5 * fan_shares
     if method == "rank":
         judge_rank = rankdata(-judge_share, method="average", axis=1)
-        return -(judge_rank + fan_ranks(fan_shares).astype(float))
+        return -(judge_rank + fan_ranks(fan_shares))
     raise ValueError(f"Unknown method: {method}")
 
 
@@ -237,13 +242,49 @@ def _boundary_blocks(
     """Split each row at the k-th worst combined score: (below, at) masks."""
     combined = np.atleast_2d(combined)
     n = combined.shape[1]
-    if not 1 <= k < n:
-        raise ValueError("k must be between 1 and n-1")
-    ordered = np.sort(combined, axis=1)
-    boundary = ordered[:, k - 1]
+    if not 1 <= k <= n:
+        raise ValueError("k must be between 1 and n")
+    boundary = np.partition(combined, k - 1, axis=1)[:, k - 1]
     below = combined < (boundary - tol)[:, None]
     at = np.abs(combined - boundary[:, None]) <= tol
     return below, at
+
+
+def decision_scores(
+    combined: np.ndarray,
+    tie_policy: TiePolicy,
+    fan_shares: np.ndarray,
+    judge_share: np.ndarray,
+    tol: float = TIE_TOL,
+) -> np.ndarray:
+    """Apply a secondary ranking. Residual ties retain exactly equal keys."""
+    combined = np.atleast_2d(combined)
+    if tie_policy == "uniform":
+        return combined
+    if tie_policy == "fan_first":
+        secondary = fan_shares
+    elif tie_policy == "judge_first":
+        secondary = judge_share
+    else:
+        raise ValueError(f"Unknown tie policy: {tie_policy}")
+    order = np.argsort(combined, axis=1)
+    ordered = np.take_along_axis(combined, order, axis=1)
+    cuts = np.diff(ordered, axis=1) > tol
+    groups = np.column_stack((np.zeros(len(combined), dtype=int), cuts.cumsum(axis=1)))
+    primary = np.take_along_axis(groups, rank_positions(order), axis=1)
+    return (combined.shape[1] + 1) * primary - fan_ranks(secondary)
+
+
+def judge_loser_probability(
+    z_survivor: np.ndarray, z_loser: np.ndarray, gamma: float
+) -> np.ndarray:
+    """Save probability for the higher-scored couple, including limiting rule."""
+    difference = np.asarray(z_survivor) - np.asarray(z_loser)
+    if np.isposinf(gamma):
+        return np.where(
+            difference > 1e-12, 1.0, np.where(difference < -1e-12, 0.0, 0.5)
+        )
+    return expit(gamma * difference)
 
 
 def direct_set_probability(
@@ -291,8 +332,7 @@ def direct_marginals(combined: np.ndarray, k: int, tol: float = TIE_TOL) -> np.n
 def _loser_probs(judge_z: np.ndarray, gamma: float) -> np.ndarray:
     """loser[a, b] = P(b eliminated | danger pair {a, b}) = sigma(gamma (T_a - T_b))."""
     z = np.asarray(judge_z, dtype=float)
-    diff = z[None, :, None] - z[None, None, :]
-    return 1.0 / (1.0 + np.exp(-gamma * diff))
+    return judge_loser_probability(z[None, :, None], z[None, None, :], gamma)
 
 
 def save_elimination_probability(
@@ -400,23 +440,11 @@ def sample_direct(
 ) -> np.ndarray:
     """Sample eliminated sets row-wise with shared uniforms."""
     combined = np.atleast_2d(np.asarray(combined, dtype=float))
-    fan_shares = np.atleast_2d(np.asarray(fan_shares, dtype=float))
-    m, n = combined.shape
-    below, at = _boundary_blocks(combined, k, tol)
+    scores = decision_scores(combined, tie_policy, fan_shares, judge_share, tol)
+    below, at = _boundary_blocks(scores, k, tol)
     size_below = below.sum(axis=1)
     need = k - size_below
-    if tie_policy == "uniform":
-        key = np.where(at, u_tie, np.inf)
-    elif tie_policy == "fan_first":
-        # Higher fan share survives: the lowest fan share inside the boundary
-        # block is eliminated first; exact fan ties use the shared uniforms.
-        key = np.where(at, fan_shares + 1e-12 * u_tie, np.inf)
-    elif tie_policy == "judge_first":
-        key = np.where(
-            at, np.broadcast_to(judge_share, (m, n)) + 1e-12 * u_tie, np.inf
-        )
-    else:
-        raise ValueError(f"Unknown tie policy: {tie_policy}")
+    key = np.where(at, u_tie, np.inf)
     order = np.argsort(key, axis=1, kind="stable")
     picked = at & (rank_positions(order) < need[:, None])
     return below | picked
@@ -448,19 +476,17 @@ def sample_save(
     else:
         z_first = z[first]
         z_second = z[second]
-    p_first_out = 1.0 / (1.0 + np.exp(-gamma * (z_second - z_first)))
+    p_first_out = judge_loser_probability(z_second, z_first, gamma)
     first_loses = u_choice < p_first_out
     return np.where(first_loses, first, second)
 
 
 def random_event_probability(
-    n: int, n_eliminated: int, season: int, finale: bool, n_finalists: int
+    n: int, n_eliminated: int, finale: bool, n_finalists: int
 ) -> float:
     """Uniform-baseline probability of the observed event."""
     if finale and n_finalists >= 2:
         return 1.0 / factorial(n_finalists)
     if not n_eliminated:
         return np.nan
-    if season_policy(season).mode == "save":
-        return 1.0 / n
     return 1.0 / comb(n, n_eliminated)

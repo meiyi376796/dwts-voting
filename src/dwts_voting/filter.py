@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .contexts import WeekSamples, prepare_contexts
+from .contexts import EventContext, WeekSamples, prepare_contexts
 from .likelihood import event_likelihood, predictive_metrics
 
 EPS = 1e-10
@@ -15,6 +15,8 @@ def _weighted_quantile(
     values: np.ndarray, weights: np.ndarray, quantiles: tuple[float, ...]
 ) -> np.ndarray:
     """Weighted quantiles column-wise; values (M, n), weights (M,)."""
+    positive = weights > 0
+    values, weights = values[positive], weights[positive]
     order = np.argsort(values, axis=0)
     sorted_values = np.take_along_axis(values, order, axis=0)
     sorted_weights = np.take_along_axis(
@@ -63,6 +65,8 @@ def infer(
     max_extra_batches: int = 20,
     seasons: tuple[int, int] | None = None,
     verbose: bool = False,
+    contexts: list[EventContext] | None = None,
+    keep_estimates: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[tuple[int, int], WeekSamples]]:
     """Run the sequential filter over all settlement events."""
     if beta < 0 or rho < 0 or kappa <= 0 or draws < 100:
@@ -71,8 +75,8 @@ def infer(
         raise ValueError(
             "ess_fraction must lie in (0, 1] and max_extra_batches must be >= 0"
         )
-    rng = np.random.default_rng(seed)
-    contexts = prepare_contexts(panel, events)
+    if contexts is None:
+        contexts = prepare_contexts(panel, events)
     if seasons is not None:
         low, high = seasons
         contexts = [c for c in contexts if low <= c.season <= high]
@@ -80,6 +84,9 @@ def infer(
     estimate_rows, weekly_rows = [], []
     samples: dict[tuple[int, int], WeekSamples] = {}
     for context in contexts:
+        seeds = np.random.SeedSequence([seed, context.season, context.week])
+        transition_seed, export_prior_seed, export_posterior_seed = seeds.spawn(3)
+        rng = np.random.default_rng(transition_seed)
         n = context.n
         ids = context.contestant_ids
         log_judge = centred_log(context.judge_share)
@@ -104,14 +111,22 @@ def infer(
             return gamma_draws / gamma_draws.sum(axis=1, keepdims=True)
 
         proposals = propose(draws)
+        pre_update = proposals
+        if keep_samples:
+            prior_rng = np.random.default_rng(export_prior_seed)
+            prior_take = prior_rng.choice(
+                draws, size=min(keep_prior, draws), replace=False
+            )
+            retained_prior = pre_update[prior_take]
         predictive = predictive_metrics(context, proposals, gamma=gamma)
         likelihood = event_likelihood(context, proposals, gamma=gamma)
         extra_batches = 0
+        ess_minimum = ess_fraction * draws
         while context.constrained and extra_batches < max_extra_batches:
             weight_sum = likelihood.sum()
             if weight_sum > 0:
                 current_ess = (weight_sum**2) / (likelihood**2).sum()
-                if current_ess >= ess_fraction * len(likelihood):
+                if current_ess >= ess_minimum:
                     break
             # Also retry when the first cloud has no compatible draw. Extra
             # batches come from the same pre-update proposal distribution.
@@ -121,28 +136,20 @@ def infer(
                 [likelihood, event_likelihood(context, extra, gamma=gamma)]
             )
             extra_batches += 1
-        # Pre-update spread from the fixed proposal cloud (before reweighting).
-        pre_update = proposals[:draws]
-        prior_mean = pre_update.mean(axis=0)
-        prior_quantiles = np.quantile(pre_update, [0.05, 0.95], axis=0)
         weight_sum = likelihood.sum()
         fallback = context.constrained and weight_sum <= 0
         if weight_sum > 0:
             weights = likelihood / weight_sum
         else:
             weights = np.full(len(likelihood), 1.0 / len(likelihood))
-        ess = float(1.0 / np.sum(weights**2))
-        ess_target_met = bool(
-            weight_sum > 0 and ess >= ess_fraction * len(proposals)
-        )
+        ess = float(1.0 / np.sum(weights**2)) if weight_sum > 0 else 0.0
+        ess_target_met = bool(weight_sum > 0 and ess >= ess_minimum)
         status = "prior_fallback_no_compatible_draw" if fallback else "conditioned"
         if context.constrained and not fallback and not ess_target_met:
             status = "conditioned_low_ess"
         if not context.constrained:
             status = "unconstrained" if context.kind == "none" else "descriptive_only"
         mean = weights @ proposals
-        sd = np.sqrt(np.maximum(weights @ (proposals**2) - mean**2, 0.0))
-        quantiles = _weighted_quantile(proposals, weights, (0.05, 0.95))
         positive = np.flatnonzero(likelihood > 0)
         if len(positive):
             closest = positive[
@@ -171,6 +178,9 @@ def infer(
                 "n_active": n,
                 "k_eliminated": context.k_eliminated,
                 "score_weeks": context.score_weeks,
+                "vote_weeks": context.vote_weeks,
+                "vote_scope": context.vote_scope,
+                "evidence_status": context.evidence_status,
                 "in_validation": context.in_validation,
                 "verified": context.verified,
                 "n_proposals": len(proposals),
@@ -179,6 +189,7 @@ def infer(
                 "ess": ess,
                 "ess_fraction": ess / len(proposals),
                 "ess_target": ess_fraction if context.constrained else np.nan,
+                "ess_target_absolute": ess_minimum if context.constrained else np.nan,
                 "ess_target_met": ess_target_met if context.constrained else np.nan,
                 "proposal_budget_exhausted": (
                     bool(
@@ -194,7 +205,12 @@ def infer(
                 **predictive,
             }
         )
-        for index, contestant_id in enumerate(ids):
+        if keep_estimates:
+            prior_mean = pre_update.mean(axis=0)
+            prior_quantiles = np.quantile(pre_update, [0.05, 0.95], axis=0)
+            sd = np.sqrt(np.maximum(weights @ (proposals**2) - mean**2, 0.0))
+            quantiles = _weighted_quantile(proposals, weights, (0.05, 0.95))
+        for index, contestant_id in enumerate(ids if keep_estimates else []):
             estimate_rows.append(
                 {
                     "season": context.season,
@@ -203,6 +219,9 @@ def infer(
                     "contestant_id": contestant_id,
                     "celebrity_name": context.names[index],
                     "kind": context.kind,
+                    "vote_weeks": context.vote_weeks,
+                    "vote_scope": context.vote_scope,
+                    "evidence_status": context.evidence_status,
                     "judge_total": context.judge_total[index],
                     "judge_share": context.judge_share[index],
                     "prior_share": prior_mean[index],
@@ -237,20 +256,16 @@ def infer(
                 proposals[:particle_state_size],
             )
         if keep_samples:
-            posterior_take = rng.choice(
+            posterior_rng = np.random.default_rng(export_posterior_seed)
+            posterior_take = posterior_rng.choice(
                 len(proposals),
                 size=min(keep_posterior, len(proposals)),
                 replace=True,
                 p=weights,
             )
-            prior_take = rng.choice(
-                len(proposals),
-                size=min(keep_prior, len(proposals)),
-                replace=False,
-            )
             samples[(context.season, context.week)] = WeekSamples(
                 context=context,
-                prior=proposals[prior_take],
+                prior=retained_prior,
                 posterior=proposals[posterior_take],
             )
         if verbose and len(weekly_rows) % 50 == 0:

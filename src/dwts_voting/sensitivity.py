@@ -201,7 +201,11 @@ def run_sensitivity(
             _, _, rule_summary = compare_rules(samples, regime)
             rule_summary["regime"] = regime
             regime_rules.append(rule_summary)
-            policy = policy_analysis(samples, regime)
+            policy = policy_analysis(
+                samples, regime,
+                locked_selections=regime_policies["prior_predictive"]["selections"]
+                if regime == "posterior" else None,
+            )
             regime_policies[regime] = policy
             policy_grids.append(
                 _tag(policy["scope_table"].assign(regime=regime), config)

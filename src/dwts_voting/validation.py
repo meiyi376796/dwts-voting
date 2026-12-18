@@ -1,26 +1,71 @@
-"""Rolling validation, tuning and ablation summaries."""
+"""Rolling pre-update evaluation and development-season tuning."""
 
 from __future__ import annotations
+
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+from itertools import product
+from multiprocessing import get_context
 
 import numpy as np
 import pandas as pd
 
+from .contexts import EventContext, prepare_contexts
 from .filter import infer
 
 
 def historical_consistency(weekly: pd.DataFrame) -> dict:
-    """Share of included events reproduced by the representative particle."""
+    """Compatibility of the representatives under the registered event models."""
     included = weekly[weekly.in_validation]
     return {
         "n_events": int(len(included)),
-        "n_consistent": int(included.back_substitution_ok.sum()),
+        "n_consistent": int(included.back_substitution_ok.eq(1).sum()),
         "consistency_rate": float(included.back_substitution_ok.mean()),
         "by_kind": included.groupby("kind").back_substitution_ok.mean().to_dict(),
+        "by_mode": included.groupby("mode").back_substitution_ok.mean().to_dict(),
     }
 
 
+def _mean_nll(probabilities: pd.Series) -> float:
+    """Mean negative log likelihood with a probability floor."""
+    return float(-np.log(probabilities.clip(lower=1e-12)).mean())
+
+
+def _metric_row(
+    events: pd.DataFrame, period: str, method: str, scope: str
+) -> dict:
+    """One validation row with targets and probabilities for an event scope."""
+    finale = scope == "finale"
+    return dict(
+        period=period,
+        method=method,
+        event_scope=scope,
+        n_events=len(events),
+        hit_target="winner" if finale else "elimination_set",
+        nll_target="full_final_order" if finale else "elimination_set",
+        model_hit_rate=(
+            events.winner_hit.mean() if finale else events.pred_hit.mean()
+        ),
+        judge_only_hit_rate=events.baseline_judge_hit.mean(),
+        random_hit_rate=events.baseline_random_hit.mean(),
+        model_nll=events.pred_nll.mean(),
+        judge_only_nll=_mean_nll(events.baseline_judge_probability),
+        random_nll=_mean_nll(events.baseline_random_probability),
+        model_winner_nll=events.winner_nll.mean() if finale else np.nan,
+        judge_only_winner_nll=(
+            _mean_nll(events.baseline_judge_winner_probability) if finale else np.nan
+        ),
+        random_winner_nll=(
+            _mean_nll(events.baseline_random_winner_probability) if finale else np.nan
+        ),
+        n_danger_events=int(events.danger_coverage.notna().sum()),
+        danger_coverage=events.danger_coverage.mean(),
+        back_substitution_ok=events.back_substitution_ok.mean(),
+    )
+
+
 def validation_tables(weekly: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Build rolling pre-update validation tables split by development/holdout."""
+    """Report separate targets and denominators for each event type."""
     rows = []
     validated = weekly[weekly.in_validation]
     periods = {
@@ -34,62 +79,87 @@ def validation_tables(weekly: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
             if method != "all":
                 subset = subset[subset.method.eq(method)]
             elim = subset[subset.kind.eq("elimination")]
-            if len(elim):
-                rows.append(
-                    {
-                        "period": period,
-                        "method": method,
-                        "event_scope": "elimination",
-                        "n_events": len(elim),
-                        "model_hit_rate": elim.pred_hit.mean(),
-                        "judge_only_hit_rate": elim.baseline_judge_hit.mean(),
-                        "random_hit_rate": elim.baseline_random_hit.mean(),
-                        "model_nll": elim.pred_nll.mean(),
-                        "judge_only_nll": -np.log(
-                            elim.baseline_judge_probability.clip(lower=1e-12)
-                        ).mean(),
-                        "random_nll": -np.log(
-                            elim.baseline_random_probability.clip(lower=1e-12)
-                        ).mean(),
-                        "danger_coverage": elim.danger_coverage.mean(),
-                        "back_substitution_ok": elim.back_substitution_ok.mean(),
-                    }
-                )
-            fin = subset[subset.kind.isin(["finale", "finale_staged"])]
-            if len(fin):
-                rows.append(
-                    {
-                        "period": period,
-                        "method": method,
-                        "event_scope": "finale",
-                        "n_events": len(fin),
-                        "model_hit_rate": fin.winner_hit.mean(),
-                        "judge_only_hit_rate": fin.baseline_judge_hit.mean(),
-                        "random_hit_rate": fin.baseline_random_hit.mean(),
-                        "model_nll": fin.pred_nll.mean(),
-                        "judge_only_nll": -np.log(
-                            fin.baseline_judge_probability.clip(lower=1e-12)
-                        ).mean(),
-                        "random_nll": -np.log(
-                            fin.baseline_random_probability.clip(lower=1e-12)
-                        ).mean(),
-                        "danger_coverage": np.nan,
-                        "back_substitution_ok": fin.back_substitution_ok.mean(),
-                    }
-                )
-    danger = validated[validated.danger_coverage.notna()]
-    finale_summary = pd.DataFrame(
-        [
-            {
-                "n_finale_events": int(
-                    validated.kind.isin(["finale", "finale_staged"]).sum()
-                ),
-                "n_save_events": len(danger),
-                "mean_danger_coverage": danger.danger_coverage.mean(),
+            direct = elim["mode"].eq("direct")
+            scopes = {
+                "elimination": elim,
+                "direct_single": elim[direct & elim.k_eliminated.eq(1)],
+                "direct_multi": elim[direct & elim.k_eliminated.gt(1)],
+                "judge_save": elim[elim["mode"].eq("save")],
+                "mixed_double": elim[elim["mode"].eq("mixed")],
+                "finale": subset[
+                    subset.kind.isin(["finale", "finale_staged"])
+                ],
             }
-        ]
-    )
+            rows.extend(
+                _metric_row(events, period, method, scope)
+                for scope, events in scopes.items()
+                if len(events)
+            )
+    danger = validated[validated.danger_coverage.notna()]
+    finale_summary = pd.DataFrame([
+        dict(
+            n_finale_events=int(
+                validated.kind.isin(["finale", "finale_staged"]).sum()
+            ),
+            n_save_events=len(danger),
+            mean_danger_coverage=danger.danger_coverage.mean(),
+        )
+    ])
     return pd.DataFrame(rows), finale_summary
+
+
+def _tune_configuration(
+    candidate: tuple[float, float, float],
+    contexts: list[EventContext] | None,
+    draws: int,
+    seeds: tuple[int, ...],
+) -> dict:
+    """Mean pre-update metrics across paired seeds for one configuration."""
+    beta, rho, kappa = candidate
+    replicates = []
+    for seed in seeds:
+        _, weekly, _ = infer(
+            pd.DataFrame(),
+            pd.DataFrame(),
+            beta=beta,
+            rho=rho,
+            kappa=kappa,
+            draws=draws,
+            seed=seed,
+            keep_samples=False,
+            seasons=(1, 21),
+            contexts=contexts,
+            keep_estimates=False,
+        )
+        train = weekly[weekly.in_validation]
+        elim = train[train.kind.eq("elimination")]
+        replicates.append(
+            dict(
+                seed=seed,
+                train_nll=train.pred_nll.mean(),
+                train_hit_rate=train.pred_hit.mean(),
+                train_elimination_nll=elim.pred_nll.mean(),
+                train_danger_coverage=elim.danger_coverage.mean(),
+                train_back_substitution_ok=train.back_substitution_ok.mean(),
+                mean_ess_fraction=train.ess_fraction.mean(),
+            )
+        )
+    replicate_table = pd.DataFrame(replicates).set_index("seed")
+    series = replicate_table.train_nll
+    return dict(
+        beta=beta,
+        rho=rho,
+        kappa=kappa,
+        **replicate_table.mean().to_dict(),
+        train_nll_sd=series.std(ddof=1) if len(seeds) > 1 else 0.0,
+        train_nll_min=series.min(),
+        train_nll_max=series.max(),
+        n_seeds=len(seeds),
+        **{
+            f"train_nll_seed_{rep_seed}": value
+            for rep_seed, value in series.items()
+        },
+    )
 
 
 def tune_hyperparameters(
@@ -97,79 +167,36 @@ def tune_hyperparameters(
     events: pd.DataFrame,
     draws: int = 4000,
     seeds: tuple[int, ...] = (202600, 202697, 202794),
+    workers: int = 1,
 ) -> tuple[pd.DataFrame, dict]:
-    """Run a paired multi-seed grid search on development-season pre-update NLL."""
-    if not seeds:
-        raise ValueError("At least one tuning seed is required")
-    candidates = [
-        (beta, rho, kappa)
-        for beta in (0.0, 0.6, 1.2)
-        for rho in (0.0, 0.5, 0.9)
-        for kappa in (25.0, 50.0, 100.0)
-    ]
-    rows = []
-    metric_names = [
-        "train_nll",
-        "train_hit_rate",
-        "train_elimination_nll",
-        "train_danger_coverage",
-        "train_back_substitution_ok",
-        "mean_ess_fraction",
-    ]
-    for beta, rho, kappa in candidates:
-        print(
-            f"Tuning beta={beta}, rho={rho}, kappa={kappa}, seeds={seeds}",
-            flush=True,
-        )
-        replicates = []
-        # The same seeds are used for every candidate to pair Monte Carlo noise.
-        for seed in seeds:
-            _, weekly, _ = infer(
-                panel,
-                events,
-                beta=beta,
-                rho=rho,
-                kappa=kappa,
-                draws=draws,
-                seed=seed,
-                keep_samples=False,
-                seasons=(1, 21),
-            )
-            train = weekly[weekly.in_validation]
-            elim = train[train.kind.eq("elimination")]
-            replicates.append(
-                {
-                    "seed": seed,
-                    "train_nll": train.pred_nll.mean(),
-                    "train_hit_rate": train.pred_hit.mean(),
-                    "train_elimination_nll": elim.pred_nll.mean(),
-                    "train_danger_coverage": elim.danger_coverage.mean(),
-                    "train_back_substitution_ok": train.back_substitution_ok.mean(),
-                    "mean_ess_fraction": train.ess_fraction.mean(),
-                }
-            )
-        replicate_table = pd.DataFrame(replicates)
-        row = {"beta": beta, "rho": rho, "kappa": kappa}
-        for metric in metric_names:
-            row[metric] = replicate_table[metric].mean()
-        row["train_nll_sd"] = (
-            replicate_table.train_nll.std(ddof=1) if len(seeds) > 1 else 0.0
-        )
-        row["train_nll_min"] = replicate_table.train_nll.min()
-        row["train_nll_max"] = replicate_table.train_nll.max()
-        row["n_seeds"] = len(seeds)
-        for replicate in replicates:
-            row[f"train_nll_seed_{replicate['seed']}"] = replicate["train_nll"]
-        rows.append(row)
+    """Search a paired grid with the same seeds and a fixed development cohort."""
+    if not seeds or workers < 1:
+        raise ValueError("At least one tuning seed and worker are required")
+    contexts = prepare_contexts(panel, events) if len(events) else None
+    candidates = list(
+        product((0.0, 0.6, 1.2), (0.0, 0.5, 0.9), (25.0, 50.0, 100.0))
+    )
+    task = partial(
+        _tune_configuration, contexts=contexts, draws=draws, seeds=seeds
+    )
+    if workers == 1:
+        rows = list(map(task, candidates))
+    else:
+        with ProcessPoolExecutor(
+            max_workers=workers, mp_context=get_context("spawn")
+        ) as pool:
+            rows = list(pool.map(task, candidates))
     tuning = pd.DataFrame(rows).sort_values(
         ["train_nll", "train_hit_rate"], ascending=[True, False]
     ).reset_index(drop=True)
     best = tuning.iloc[0]
-    selected = {key: float(best[key]) for key in ["beta", "rho", "kappa"]}
+    selected = {key: float(best[key]) for key in ("beta", "rho", "kappa")}
     return tuning, selected
 
 
-def ablation_table(tuning: pd.DataFrame, selected: dict[str, float]) -> pd.DataFrame:
+def ablation_table(
+    tuning: pd.DataFrame, selected: dict[str, float]
+) -> pd.DataFrame:
     """Compare complete and ablated priors without using holdout for selection."""
     definitions = {
         "selected": (selected["beta"], selected["rho"], selected["kappa"]),
@@ -202,4 +229,4 @@ def ablation_table(tuning: pd.DataFrame, selected: dict[str, float]) -> pd.DataF
         "train_danger_coverage",
         "train_back_substitution_ok",
     ]
-    return pd.DataFrame(rows)[columns]
+    return pd.DataFrame(rows, columns=columns)

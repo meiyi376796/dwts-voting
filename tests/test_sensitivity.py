@@ -33,6 +33,8 @@ class SensitivityTests(unittest.TestCase):
                 "season": [1, 2],
                 "kind": ["elimination", "elimination"],
                 "method": ["percentage", "percentage"],
+                "mode": ["direct", "direct"],
+                "k_eliminated": [1, 1],
                 "in_validation": [True, True],
                 "ess_target_met": [True, False],
                 "pred_hit": [1.0, 0.0],

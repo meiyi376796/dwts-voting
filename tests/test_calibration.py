@@ -1,3 +1,4 @@
+import math
 import unittest
 
 from dwts_voting.calibration import build_synthetic_panel, simulate_calibration
@@ -35,8 +36,19 @@ class SimulationCalibrationTests(unittest.TestCase):
         self.assertEqual(len(summary), 1)
         self.assertEqual(len(weekly), 95)
         self.assertEqual(len(detail), 570)
-        self.assertGreaterEqual(summary.iloc[0].coverage_90, 0)
-        self.assertLessEqual(summary.iloc[0].coverage_90, 1)
+        row = summary.iloc[0]
+        self.assertGreaterEqual(row.coverage_90, 0)
+        self.assertLessEqual(row.coverage_90, 1)
+        self.assertEqual(row.coverage_se_method, "season_cluster_bootstrap")
+        self.assertLessEqual(row.coverage_ci_low, row.coverage_90)
+        self.assertLessEqual(row.coverage_90, row.coverage_ci_high)
+        self.assertGreater(row.n_independent_simulated_seasons, 1)
+        for value in (
+            row.coverage_standard_error,
+            row.coverage_ci_low,
+            row.coverage_ci_high,
+        ):
+            self.assertTrue(math.isfinite(value))
         self.assertFalse(detail.fan_share.isna().any())
 
 

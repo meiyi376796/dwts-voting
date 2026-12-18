@@ -1,20 +1,20 @@
 import unittest
-import warnings
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
-import pandas as pd
+from scipy import sparse
+from scipy.linalg import cho_factor, cho_solve
+from scipy.optimize import minimize
 
 import dwts_voting.factors as factors
+from dwts_voting.event_evidence import TEMPORARY_PARTNER_WEEKS
 from dwts_voting.factors import (
     build_factor_frame,
-    channel_comparison,
-    fit_channel,
+    fit_channels,
+    fit_placements,
     industry_groups,
     partner_experience,
-    placement_model,
 )
+from dwts_voting.reml import REMLDesign
 from dwts_voting.season_paths import (
     all_season_paths,
     season_backward_paths,
@@ -104,12 +104,24 @@ class MixedModelTests(unittest.TestCase):
     def test_frame_scales_positive(self):
         self.assertGreater(self.frame.scale_judge, 0)
         self.assertGreater(self.frame.scale_fan, 0)
-        expected = self.data.panel[self.data.panel.season.between(3, 12)]
-        self.assertEqual(len(self.frame.rows), len(expected))
+        eligible = [
+            sample.context
+            for key, sample in self.samples.items()
+            if sample.context.vote_scope == "weekly"
+            and not (
+                sample.context.likelihood_one
+                and sample.context.kind != "none"
+            )
+            and key not in TEMPORARY_PARTNER_WEEKS
+        ]
+        self.assertEqual(
+            len(self.frame.rows), sum(context.n for context in eligible)
+        )
 
     def test_channel_fit_and_age_penalty(self):
-        judge = fit_channel(self.frame, path_index=0, channel="judge")
-        fan = fit_channel(self.frame, path_index=0, channel="fan")
+        design = factors._channel_design(self.frame)
+        judge = design.fit("judge")
+        fan = design.fit("fan", 0)
         self.assertTrue(judge.converged)
         self.assertTrue(fan.converged)
         self.assertTrue(np.isfinite(judge.params).all())
@@ -117,7 +129,7 @@ class MixedModelTests(unittest.TestCase):
         self.assertLess(judge.params["age10"], fan.params["age10"])
 
     def test_channel_bootstrap_diagnostics_account_for_replicates(self):
-        table, _ = channel_comparison(self.frame, n_bootstrap=2, seed=4)
+        table = fit_channels(self.frame, n_bootstrap=2, seed=4).coefficients
         self.assertTrue((table.n_bootstrap_requested == 2).all())
         self.assertTrue(
             (
@@ -138,7 +150,7 @@ class MixedModelTests(unittest.TestCase):
         self.assertFalse(frame.rows.season.eq(5).any())
 
     def test_placement_model(self):
-        table = placement_model(self.data.contestants, n_bootstrap=10)
+        table = fit_placements(self.data.contestants, n_bootstrap=10)[0]
         age = table.set_index("term").loc["age10"]
         self.assertLess(age.coefficient, 0)
         self.assertLessEqual(age.ci_low, age.ci_high)
@@ -151,98 +163,114 @@ class MixedModelTests(unittest.TestCase):
             ).all()
         )
 
-    def test_hessian_warning_requires_cross_optimizer_agreement(self):
-        def result(age, llf=-10.0):
-            return SimpleNamespace(
-                converged=True,
-                params=pd.Series({"age10": age, "Group Var": 0.1}),
-                fe_params=pd.Series({"age10": age}),
-                cov_re=pd.DataFrame([[0.1]]),
-                scale=0.2,
-                llf=llf,
+    def test_duplicate_season_copies_preserve_shared_partner_and_separate_weeks(
+        self,
+    ):
+        resampled = factors._bootstrap_frame(
+            self.frame, np.array([5, 5, 7]), np.random.default_rng(17)
+        )
+        rows = resampled.rows
+        self.assertEqual(rows.week_block.nunique(), 3)
+        for _, block in rows[rows.season.eq(5)].groupby("contestant_id"):
+            self.assertEqual(block.partner_id.nunique(), 1)
+            self.assertEqual(block.cs_id.nunique(), 2)
+        original = (
+            self.frame.rows.set_index("contestant_id").partner_id.to_dict()
+        )
+        self.assertEqual(
+            rows.partner_id.to_list(),
+            rows.contestant_id.map(original).to_list(),
+        )
+
+    def test_sparse_reml_coefficients_equal_dense_gls_at_fitted_variances(self):
+        rng = np.random.default_rng(11)
+        groups = np.repeat(np.arange(10), 5)
+        z = sparse.csr_matrix(np.eye(10)[groups])
+        x = np.column_stack(
+            [np.ones(len(groups)), rng.normal(size=len(groups))]
+        )
+        y = (
+            1.2 * x[:, 1]
+            + rng.normal(scale=1.2, size=10)[groups]
+            + rng.normal(scale=0.3, size=len(groups))
+        )
+        fit = REMLDesign(x, (z,)).fit(y)
+        self.assertTrue(fit.converged)
+        covariance = (
+            fit.residual_variance * np.eye(len(groups))
+            + fit.component_variances[0] * (z @ z.T).toarray()
+        )
+        z_inverse_x = np.linalg.solve(covariance, x)
+        beta = np.linalg.solve(x.T @ z_inverse_x, z_inverse_x.T @ y)
+        np.testing.assert_allclose(fit.coefficients, beta, atol=1e-10)
+
+    def test_sparse_reml_variances_match_dense_reference(self):
+        rng = np.random.default_rng(20261218)
+        n = 48
+        first = np.repeat(np.arange(8), 6)
+        second = np.tile(np.arange(12), 4)
+        z1 = sparse.csr_matrix(np.eye(8)[first])
+        z2 = sparse.csr_matrix(np.eye(12)[second])
+        x = np.column_stack([np.ones(n), rng.normal(size=n)])
+        y = (
+            0.8 * x[:, 1]
+            + 0.7 * rng.normal(size=8)[first]
+            + 0.4 * rng.normal(size=12)[second]
+            + 0.5 * rng.normal(size=n)
+        )
+        fit = REMLDesign(x, (z1, z2)).fit(y)
+        self.assertTrue(fit.converged)
+
+        z = sparse.hstack([z1, z2]).toarray()
+        sizes = np.array([8, 12])
+        df = n - x.shape[1]
+
+        def dense_objective(theta):
+            variance = np.exp(theta[0])
+            ratios = np.expm1(theta[1:])
+            d = np.repeat(ratios, sizes)
+            v0 = np.eye(n) + (z * d) @ z.T
+            v0_factor = cho_factor(v0, lower=True)
+            logdet = 2.0 * np.log(np.diag(v0_factor[0])).sum()
+            vi_x = cho_solve(v0_factor, x)
+            vi_y = cho_solve(v0_factor, y)
+            fixed_gram = x.T @ vi_x
+            fixed_factor = cho_factor(fixed_gram, lower=True)
+            logdet_fixed = 2.0 * np.log(np.diag(fixed_factor[0])).sum()
+            coefficient = cho_solve(fixed_factor, x.T @ vi_y)
+            rss = float(y @ vi_y - (x.T @ vi_y) @ coefficient)
+            residual_variance = rss / df
+            return 0.5 * (
+                df * np.log(residual_variance) + logdet + logdet_fixed
             )
 
-        def model_for(fit_result):
-            def fit(**kwargs):
-                warnings.warn(
-                    "The Hessian matrix at the estimated parameter values "
-                    "is not positive definite."
-                )
-                return fit_result
-
-            return SimpleNamespace(fit=fit)
-
-        data = pd.DataFrame({"partner_id": ["a"]})
-        agreed = [model_for(result(-0.1)), model_for(result(-0.1))]
-        with patch("dwts_voting.factors.smf.mixedlm", side_effect=agreed):
-            fit = factors._fit_mixedlm_stable("y ~ age10", data)
-        self.assertIsNotNone(fit.result)
-        self.assertEqual(fit.attempts, 2)
-        self.assertIn(
-            "hessian_warning_cross_optimizer_agreement", fit.warning_flags
+        start = np.array([
+            np.log(fit.residual_variance),
+            *np.log1p(fit.component_variances / fit.residual_variance),
+        ])
+        reference = minimize(
+            dense_objective,
+            start,
+            method="L-BFGS-B",
+            bounds=[(-8.0, 4.0), (0.0, 8.0), (0.0, 8.0)],
+            options={"gtol": 1e-8, "ftol": 1e-10, "maxiter": 400},
         )
-
-        disagreed = [
-            model_for(result(-0.1)),
-            model_for(result(0.2)),
-            model_for(result(0.2)),
-        ]
-        with patch("dwts_voting.factors.smf.mixedlm", side_effect=disagreed):
-            fit = factors._fit_mixedlm_stable("y ~ age10", data)
-        self.assertIsNone(fit.result)
-        self.assertEqual(fit.failure, "optimizer_disagreement")
-
-    def test_placement_model_excludes_failed_bootstrap_fits(self):
-        result = SimpleNamespace(
-            params=pd.Series({"Intercept": 0.5, "age10": -0.1}),
-            cov_re=pd.DataFrame([[0.01]]),
-            scale=0.1,
+        self.assertTrue(reference.success, reference.message)
+        residual_variance = np.exp(reference.x[0])
+        component_variances = np.expm1(reference.x[1:]) * residual_variance
+        self.assertAlmostEqual(fit.objective, reference.fun, places=6)
+        np.testing.assert_allclose(
+            fit.residual_variance,
+            residual_variance,
+            rtol=1e-4,
+            atol=1e-6,
         )
-        point = SimpleNamespace(
-            result=result,
-            optimizer="lbfgs",
-            attempts=1,
-            warning_flags=(),
-            failure="",
+        np.testing.assert_allclose(
+            fit.component_variances,
+            component_variances,
+            rtol=1e-4,
+            atol=1e-5,
         )
-        failed = SimpleNamespace(
-            result=None,
-            optimizer="",
-            attempts=3,
-            warning_flags=(),
-            failure="bfgs_not_converged",
-        )
-        with patch(
-            "dwts_voting.factors._fit_mixedlm_stable",
-            side_effect=[point, failed, failed],
-        ) as fit_mock:
-            table = placement_model(self.data.contestants, n_bootstrap=2)
-        self.assertIn("C(season)", fit_mock.call_args_list[0].args[0])
-        for call in fit_mock.call_args_list[1:]:
-            self.assertIn("C(bootstrap_season)", call.args[0])
-            self.assertEqual(call.args[1].bootstrap_season.nunique(), 34)
-        self.assertTrue(table.ci_low.isna().all())
-        self.assertTrue(table.ci_high.isna().all())
-        self.assertEqual(set(table.n_bootstrap_ok), {0})
-        self.assertEqual(set(table.n_bootstrap_failed), {2})
-        self.assertEqual(set(table.bootstrap_ci_status), {"unavailable"})
-        self.assertEqual(
-            set(table.bootstrap_failure_reasons), {"bfgs_not_converged:2"}
-        )
-
-    def test_placement_model_rejects_unstable_point_fit(self):
-        failed = SimpleNamespace(
-            result=None,
-            optimizer="",
-            attempts=3,
-            warning_flags=(),
-            failure="bfgs_nonpositive_hessian",
-        )
-        with patch(
-            "dwts_voting.factors._fit_mixedlm_stable", return_value=failed
-        ):
-            with self.assertRaisesRegex(RuntimeError, "Hessian-stable"):
-                placement_model(self.data.contestants, n_bootstrap=0)
 
 
 if __name__ == "__main__":

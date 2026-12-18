@@ -179,7 +179,9 @@ def build_synthetic_panel(
 def _summary(detail: pd.DataFrame, weekly: pd.DataFrame) -> pd.DataFrame:
     """Aggregate recovery metrics per calibration scenario."""
     rows = []
-    for scenario, group in detail.groupby("scenario", sort=False):
+    for scenario_index, (scenario, group) in enumerate(
+        detail.groupby("scenario", sort=False)
+    ):
         by_week = group.groupby(["batch", "season", "week"])
         correlation = by_week[["true_fan_share", "fan_share"]].apply(
             lambda values: spearmanr(
@@ -190,9 +192,12 @@ def _summary(detail: pd.DataFrame, weekly: pd.DataFrame) -> pd.DataFrame:
         coverage = (group.true_fan_share >= group.fan_lo90) & (
             group.true_fan_share <= group.fan_hi90
         )
-        weekly_coverage = coverage.groupby(
-            [group.batch, group.season, group.week]
-        ).mean()
+        clusters = coverage.groupby([group.batch, group.season]).agg(["sum", "size"])
+        rng = np.random.default_rng(202641 + scenario_index)
+        take = rng.integers(0, len(clusters), size=(2000, len(clusters)))
+        covered_counts = clusters["sum"].to_numpy()[take].sum(axis=1)
+        total_counts = clusters["size"].to_numpy()[take].sum(axis=1)
+        resampled_coverage = covered_counts / total_counts
         error = group.fan_share - group.true_fan_share
         validated = scenario_weekly[scenario_weekly.in_validation]
         rows.append(
@@ -206,10 +211,11 @@ def _summary(detail: pd.DataFrame, weekly: pd.DataFrame) -> pd.DataFrame:
                 "share_rmse": np.sqrt(np.mean(error**2)),
                 "vote_index_rmse_10000": 10000 * np.sqrt(np.mean(error**2)),
                 "coverage_90": coverage.mean(),
-                "coverage_standard_error": (
-                    weekly_coverage.std(ddof=1) / np.sqrt(len(weekly_coverage))
-                ),
-                "coverage_se_method": "week_cluster",
+                "coverage_standard_error": resampled_coverage.std(ddof=1),
+                "coverage_ci_low": np.quantile(resampled_coverage, 0.025),
+                "coverage_ci_high": np.quantile(resampled_coverage, 0.975),
+                "coverage_se_method": "season_cluster_bootstrap",
+                "n_independent_simulated_seasons": len(clusters),
                 "mean_interval_width90": group.interval_width90.mean(),
                 "mean_weekly_spearman": correlation.mean(),
                 "rolling_elimination_hit_rate": validated[

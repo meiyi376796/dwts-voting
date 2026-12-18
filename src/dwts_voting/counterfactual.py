@@ -9,8 +9,9 @@ from .contexts import EventContext, WeekSamples
 from .rules import (
     champion_shares,
     combined_scores,
+    decision_scores,
+    fan_ranks,
     judge_zscore,
-    rank_positions,
     sample_direct,
     sample_save,
 )
@@ -40,35 +41,58 @@ def regime_probabilities(sample: WeekSamples, regime: str) -> np.ndarray:
     raise ValueError(f"Unknown sampling regime: {regime}")
 
 
+def eligible_rule_event(context: EventContext) -> bool:
+    """Singles and confirmed direct sets share the counterfactual comparison."""
+    return (
+        context.kind == "elimination" and context.in_validation
+        and (context.k_eliminated == 1 or context.mode == "direct")
+    )
+
+
+def rule_mask(
+    judge_share: np.ndarray, fan_shares: np.ndarray, method: str, mode: str,
+    k: int, tie_policy: str, gamma: float, u_tie: np.ndarray, u_choice: np.ndarray,
+) -> np.ndarray:
+    """Compute outcomes on a common set of candidate uniforms."""
+    combined = combined_scores(judge_share, fan_shares, method)
+    if mode == "direct":
+        return sample_direct(
+            combined, k, tie_policy, fan_shares, judge_share, u_tie
+        )
+    scores = decision_scores(combined, tie_policy, fan_shares, judge_share)
+    z = judge_zscore(judge_share, axis=1 if judge_share.ndim == 2 else None)
+    saved_out = sample_save(scores, z, gamma, u_tie, u_choice)
+    mask = np.zeros_like(fan_shares, dtype=bool)
+    mask[np.arange(len(mask)), saved_out] = True
+    return mask
+
+
 def _simulated_outcomes(
     context: EventContext,
     fan_shares: np.ndarray,
     u_tie: np.ndarray,
     u_choice: np.ndarray,
+    gamma: float = 0.0,
+    tie_policy: str = "uniform",
 ) -> dict[str, np.ndarray]:
-    """Eliminated-index samples under each applicable rule (shared uniforms)."""
+    """Simulate the same lineup through each applicable rule."""
+    k = context.k_eliminated
     outcomes = {}
     for label, (method, mode) in RULES.items():
-        if context.k_eliminated > 1 and mode == "save":
-            continue  # a save applies to single eliminations only
-        combined = combined_scores(context.judge_share, fan_shares, method)
-        if mode == "direct":
-            mask = sample_direct(
-                combined,
-                context.k_eliminated,
-                "uniform",
-                fan_shares,
-                context.judge_share,
-                u_tie,
-            )
-            if context.k_eliminated == 1:
-                outcomes[label] = np.argmax(mask, axis=1)
-            else:
-                outcomes[label] = mask  # boolean M x n for multi-elimination
-        else:
-            outcomes[label] = sample_save(
-                combined, context.judge_z, 0.0, u_tie, u_choice
-            )
+        if k > 1 and mode == "save":
+            continue
+        mask = rule_mask(
+            context.judge_share,
+            fan_shares,
+            method,
+            mode,
+            k,
+            tie_policy,
+            gamma,
+            u_tie,
+            u_choice,
+        )
+        outcomes[label] = np.argmax(mask, axis=1) if k == 1 else mask
     return outcomes
 
 
@@ -84,19 +108,27 @@ def compare_rules(
     regime: str = "prior_predictive",
     seed: int = 202620,
     n_bootstrap: int = 2000,
+    gamma: float = 0.0,
+    tie_policy: str = "uniform",
+    single_only: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Run the four-rule paired comparison on eligible events."""
     rng = np.random.default_rng(seed)
     weekly_rows = []
     for _, sample in sorted(samples.items()):
         context = sample.context
-        if context.kind != "elimination" or not context.in_validation:
+        if not eligible_rule_event(context):
+            continue
+        if single_only and context.k_eliminated != 1:
             continue
         fan_shares = regime_probabilities(sample, regime)
         m, n = fan_shares.shape
-        u_tie = rng.random((m, n))
-        u_choice = rng.random(m)
-        outcomes = _simulated_outcomes(context, fan_shares, u_tie, u_choice)
+        event_rng = np.random.default_rng([seed, context.season, context.week])
+        u_tie = event_rng.random((m, n))
+        u_choice = event_rng.random(m)
+        outcomes = _simulated_outcomes(
+            context, fan_shares, u_tie, u_choice, gamma, tie_policy
+        )
         labels = sorted(outcomes)
         k = context.k_eliminated
         row = {
@@ -104,6 +136,8 @@ def compare_rules(
             "week": context.week,
             "event_id": context.event_id,
             "method_era": context.method,
+            "mode": context.mode,
+            "evidence_status": context.evidence_status,
             "k_eliminated": k,
             "n_scenarios": m,
         }
@@ -141,6 +175,8 @@ def compare_rules(
             {
                 "comparison": column.replace("diff::", ""),
                 "n_seasons": len(values),
+                "n_events": int(weekly[column].notna().sum()),
+                "week_weighted_mean": weekly[column].mean(),
                 "equal_season_mean": values.mean(),
                 "ci_low": boot[0],
                 "ci_high": boot[1],
@@ -156,14 +192,12 @@ def channel_alignment(
 ) -> np.ndarray:
     """Per scenario: share of cross pairs ordered with the channel."""
     n = values.shape[1]
-    survivors = ~eliminated_mask
+    ranks = fan_ranks(values)
     k = eliminated_mask.sum(axis=1)
-    diff = values[:, :, None] - values[:, None, :]  # (m, i, l)
-    phi = (diff > 1e-12).astype(float) + 0.5 * (np.abs(diff) <= 1e-12)
-    pair = survivors[:, :, None] & eliminated_mask[:, None, :]
-    total = (phi * pair).sum(axis=(1, 2))
+    # Sum of cross-pair wins equals the rank sum less within-eliminated pairs.
+    total = (ranks * eliminated_mask).sum(axis=1) - k * (k + 1) / 2.0
     denom = k * (n - k)
-    return np.where(denom > 0, total / np.maximum(denom, 1), np.nan)
+    return np.divide(total, denom, out=np.full(len(k), np.nan), where=denom > 0)
 
 
 def alignment_metrics(
@@ -177,7 +211,7 @@ def alignment_metrics(
     rows = []
     for _, sample in sorted(samples.items()):
         context = sample.context
-        if context.kind != "elimination" or not context.in_validation:
+        if not eligible_rule_event(context) or context.k_eliminated != 1:
             continue
         fan_shares = regime_probabilities(sample, regime)
         m, n = fan_shares.shape
@@ -185,11 +219,8 @@ def alignment_metrics(
         u_choice = rng.random(m)
         outcomes = _simulated_outcomes(context, fan_shares, u_tie, u_choice)
         for label, outcome in outcomes.items():
-            if context.k_eliminated == 1:
-                mask = np.zeros((m, n), dtype=bool)
-                mask[np.arange(m), outcome] = True
-            else:
-                mask = outcome
+            mask = np.zeros((m, n), dtype=bool)
+            mask[np.arange(m), outcome] = True
             a_judge = channel_alignment(
                 np.broadcast_to(context.judge_share, (m, n)), mask
             )
@@ -200,6 +231,7 @@ def alignment_metrics(
                     "week": context.week,
                     "event_id": context.event_id,
                     "rule": label,
+                    "k_eliminated": context.k_eliminated,
                     "alignment_judge": np.nanmean(a_judge),
                     "alignment_fan": np.nanmean(a_fan),
                 }
@@ -222,6 +254,7 @@ def alignment_metrics(
             {
                 "rule": rule,
                 "n_seasons": len(group),
+                "n_events": int(weekly.rule.eq(rule).sum()),
                 "alignment_judge": group.alignment_judge.mean(),
                 "alignment_judge_ci": judge_ci,
                 "alignment_fan": group.alignment_fan.mean(),
@@ -273,7 +306,7 @@ def perturbation_flips(
     rows = []
     for _, sample in sorted(samples.items()):
         context = sample.context
-        if context.kind != "elimination" or not context.in_validation:
+        if not eligible_rule_event(context):
             continue
         if context.k_eliminated != 1:
             continue  # flips defined on ordinary single eliminations
@@ -398,6 +431,11 @@ def controversial_cases(
     """Tabulate weekly four-rule risks and save increments for the four cases."""
     rng = np.random.default_rng(seed)
     summary_rows, weekly_rows = [], []
+    raw_totals = None
+    if "recorded_week_judge_total" in estimates:
+        raw_totals = estimates.set_index(
+            ["season", "week", "contestant_id"]
+        )["recorded_week_judge_total"]
     for season, name in CASE_NAMES.items():
         person = estimates[
             estimates.season.eq(season) & estimates.celebrity_name.eq(name)
@@ -412,9 +450,15 @@ def controversial_cases(
                 continue
             context = sample.context
             index = context.names.index(name)
-            lowest = np.flatnonzero(
-                np.isclose(context.judge_total, context.judge_total.min())
+            recorded = (
+                np.array([
+                    raw_totals.loc[(season, int(row.week), cid)]
+                    for cid in context.contestant_ids
+                ])
+                if raw_totals is not None
+                else context.judge_total
             )
+            lowest = np.flatnonzero(np.isclose(recorded, recorded.min()))
             judge_last_weeks += int(index in lowest)
             judge_last_unique += int(len(lowest) == 1 and index == lowest[0])
             for regime in regimes:
@@ -422,7 +466,7 @@ def controversial_cases(
                 m, n = fan_shares.shape
                 u_tie = rng.random((m, n))
                 u_choice = rng.random(m)
-                single = context.kind == "elimination" and context.k_eliminated == 1
+                single = eligible_rule_event(context) and context.k_eliminated == 1
                 if single:
                     outcomes = _simulated_outcomes(
                         context, fan_shares, u_tie, u_choice
@@ -448,9 +492,14 @@ def controversial_cases(
                         "week": int(row.week),
                         "kind": context.kind,
                         "judge_share": context.judge_share[index],
+                        "recorded_week_judge_total": recorded[index],
+                        "score_weeks": context.score_weeks,
+                        "vote_weeks": context.vote_weeks,
+                        "vote_scope": context.vote_scope,
+                        "in_validation": context.in_validation,
                         "judge_rank_in_week": float(
-                            pd.Series(-context.judge_total)
-                            .rank(method="min")
+                            pd.Series(-recorded)
+                            .rank(method="average")
                             .iloc[index]
                         ),
                         "fan_share": fan_shares[:, index].mean(),
@@ -485,6 +534,7 @@ def controversial_cases(
                     "celebrity_name": name,
                     "placement": int(placement),
                     "weeks": len(part),
+                    "n_risk_weeks": int(part["risk::rank_direct"].notna().sum()),
                     "judge_last_weeks_including_ties": judge_last_weeks,
                     "judge_last_weeks_unique": judge_last_unique,
                     "mean_fan_share": part.fan_share.mean(),
@@ -510,7 +560,7 @@ def finale_rule_comparison(
     rows = []
     for _, sample in sorted(samples.items()):
         context = sample.context
-        if not sample.finale:
+        if not sample.finale or not context.in_validation:
             continue
         actual_champion = context.finale_order[0]
         for regime in regimes:
@@ -519,10 +569,20 @@ def finale_rule_comparison(
                 combined = combined_scores(
                     context.judge_share, fan_shares, method
                 )
-                champion_probability = champion_shares(combined)
-                order = np.argsort(-combined, axis=1)
-                positions = rank_positions(order) + 1.0
-                modal = int(np.argmax(champion_probability))
+                scores = decision_scores(
+                    combined,
+                    context.tie_policy,
+                    fan_shares,
+                    context.judge_share,
+                )
+                champion_probability = champion_shares(scores)
+                positions = fan_ranks(scores)
+                modal = np.isclose(
+                    champion_probability,
+                    champion_probability.max(),
+                    atol=1e-12,
+                    rtol=0.0,
+                )
                 rows.append(
                     {
                         "regime": regime,
@@ -533,7 +593,8 @@ def finale_rule_comparison(
                         "is_historical_method": method == context.method,
                         "n_finalists": context.n,
                         "champion_probability": champion_probability[actual_champion],
-                        "modal_is_actual": bool(modal == actual_champion),
+                        "modal_is_actual": bool(modal[actual_champion]),
+                        "modal_hit_credit": float(modal[actual_champion] / modal.sum()),
                         "actual_champion_mean_rank": positions[
                             :, actual_champion
                         ].mean(),

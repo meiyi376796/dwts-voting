@@ -35,6 +35,10 @@ class EventContext:
     finale_order: tuple[int, ...]  # best -> worst, full lineup, for finales
     placements: dict[int, int]
     score_weeks: str
+    vote_weeks: str = ""
+    vote_scope: str = "weekly"
+    evidence_status: str = "contest_schema"
+    mixed_order: tuple[int, int, int] | None = None  # auto out, judge out, saved
 
     @property
     def n(self) -> int:
@@ -77,7 +81,7 @@ def prepare_contexts(panel: pd.DataFrame, events: pd.DataFrame) -> list[EventCon
     """Join the event table with window-summed judge totals."""
     contexts: list[EventContext] = []
     for event in settlement_events(events).itertuples():
-        ids = str(event.candidate_ids).split("|")
+        ids = sorted(str(event.candidate_ids).split("|"))
         totals = event_score_totals(panel, event).set_index("contestant_id")
         judge_total = totals.loc[ids, "judge_total"].to_numpy(float)
         judge_share = totals.loc[ids, "judge_share"].to_numpy(float)
@@ -97,6 +101,16 @@ def prepare_contexts(panel: pd.DataFrame, events: pd.DataFrame) -> list[EventCon
             else str(raw_eliminated).split("|")
         )
         eliminated = tuple(ids.index(e) for e in eliminated_ids)
+        mixed_order = None
+        if event.mode == "mixed":
+            mixed_order = tuple(
+                ids.index(cid)
+                for cid in (
+                    event.auto_eliminated_id,
+                    event.judge_eliminated_id,
+                    event.judge_saved_id,
+                )
+            )
         finale_order: tuple[int, ...] = ()
         if event.kind in ("finale", "finale_staged"):
             finale_order = tuple(
@@ -124,6 +138,12 @@ def prepare_contexts(panel: pd.DataFrame, events: pd.DataFrame) -> list[EventCon
                 finale_order=finale_order,
                 placements=placements,
                 score_weeks=str(event.score_weeks),
+                vote_weeks=str(getattr(event, "vote_weeks", event.week)),
+                vote_scope=str(getattr(event, "vote_scope", "weekly")),
+                evidence_status=str(
+                    getattr(event, "evidence_status", "contest_schema")
+                ),
+                mixed_order=mixed_order,
             )
         )
     return contexts

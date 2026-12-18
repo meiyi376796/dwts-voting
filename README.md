@@ -51,7 +51,7 @@ python3 scripts/run_pipeline.py
 python3 scripts/run_research.py --skip-foundation
 ```
 
-所有入口均支持 `--help`。路径、抽样数和 bootstrap 次数可通过命令行参数调整。
+所有入口均支持 `--help`；各入口可用的路径、抽样数和 bootstrap 次数等参数可通过命令行调整。
 
 ## 项目结构
 
@@ -79,12 +79,12 @@ dwts-voting/
 ## 研究流程
 
 1. **数据清洗与审查**：规范化身份和行业字段，构建选手表、活跃周面板及身份映射，保留原始文件和输入哈希。
-2. **结算事件构建**：确定候选阵容、评分窗口、淘汰集合、决赛顺序和行政离场，显式处理累计评分、双淘汰及特殊决赛。
+2. **结算事件与证据登记**：确定候选阵容、评分窗口、淘汰集合、决赛顺序和行政离场。已核实的结转窗口、混合双淘汰与特殊流程由 `event_evidence.py` 逐场记录来源，异常窗口保留描述或待核实状态。
 3. **规则与似然**：实现排名/百分比合成、直接淘汰、评委救人和并列处理，将观测事件转换为粒子似然。
 4. **多种子调参**：在开发季 1–21 上使用共同随机数网格搜索，报告各种子 NLL 及种子间离散度。
 5. **逐周粒子滤波**：结合评委信号和前一周状态估计投票份额，并保存先验、后验和事件诊断。
 6. **验证与校准**：进行滚动结果验证、历史回代检查和已知真值模拟恢复。
-7. **下游分析**：计算结构界，比较四种规则，分析争议案例、FFBS 整季路径、因素模型及 ν 票差压缩政策。
+7. **下游分析**：计算结构界，比较四种规则，分析争议案例、前向滤波—后向采样（FFBS）整季路径、因素模型及 ν 票差压缩政策。
 8. **敏感性分析**：对平均训练 NLL 排名靠前的配置使用相同最终推断种子，比较份额、验证、规则和政策结论，并提供 ESS 达标子集诊断。
 
 ## 模块组织
@@ -93,12 +93,12 @@ dwts-voting/
 |---|---|
 | `schemas.py`、`paths.py` | 输入 schema、共享列定义与项目路径 |
 | `preprocess.py`、`audit.py`、`descriptive.py` | 数据清洗、质量审查与描述统计 |
-| `events.py`、`contexts.py` | 结算事件、评分窗口和粒子上下文 |
+| `event_evidence.py`、`events.py`、`contexts.py` | 例外事件来源证据、结算事件与粒子上下文 |
 | `rules.py`、`likelihood.py` | 确定性规则、概率事件引擎与预测指标 |
 | `filter.py`、`validation.py` | 粒子滤波、滚动验证、多种子调参与消融 |
 | `feasibility.py` | 百分比 LP 界与排名 MILP 界 |
 | `counterfactual.py`、`season_paths.py` | 规则反事实、扰动、争议案例与 FFBS 路径 |
-| `factors.py` | 双通道交叉混合效应与最终名次模型 |
+| `factors.py`、`reml.py` | 双通道交叉随机效应模型、最终名次模型与稀疏剖面 REML |
 | `policy.py` | ν 票差压缩政策评价 |
 | `calibration.py` | 已知真值模拟恢复检验 |
 | `sensitivity.py` | 参数配置、份额差异、规则、政策和 ESS 敏感性管线 |
@@ -110,7 +110,7 @@ dwts-voting/
 
 ### ESS 与补样
 
-- 默认后验 ESS 目标为提案数的 10%。
+- 默认后验 ESS 目标为每事件初始提案数的 10%。
 - ESS 不足或首批完全无兼容粒子时，继续从相同的更新前提议分布补样。
 - 默认最多增加 20 个批次；仍未达标时标记为 `conditioned_low_ess`。
 - `weekly_diagnostics.csv` 记录 ESS、目标达成状态、额外批次和预算耗尽状态。
@@ -118,7 +118,7 @@ dwts-voting/
 
 ### 混合效应模型
 
-名次模型仅使用收敛且参数有限的拟合。出现非正定 Hessian 时，必须由不同优化器在固定效应和对数似然上交叉验证一致，否则剔除。双通道与名次模型输出均记录 bootstrap 成功、失败及警告信息。
+双通道因素模型与最终名次模型使用稀疏剖面 REML（`reml.py`）。点估计记录收敛与边界状态；赛季块 bootstrap 记录成功与失败数，失败原因写入结果表的 `bootstrap_failure_reasons` 列。因素与名次模型的区间只使用收敛且参数有限的拟合。求解器先以 L-BFGS-B 优化，必要时用 Powell 复核。
 
 这些诊断用于说明数值可靠性，不会将失败拟合静默转化为有效证据。
 
@@ -144,6 +144,7 @@ dwts-voting/
 | 文件 | 内容 |
 |---|---|
 | `outputs/analysis/rule_summary.csv` | 四规则配对差异的等季平均与 bootstrap 区间 |
+| `outputs/analysis/rule_summary_single.csv` | 共同单淘汰周的四规则配对差异 |
 | `outputs/analysis/alignment_summary.csv` | 评委与观众通道一致度 |
 | `outputs/analysis/perturbation_summary.csv` | 受控份额转移的翻转率 |
 | `outputs/analysis/controversial_cases.csv` | 争议案例风险与救人增量 |
@@ -151,6 +152,7 @@ dwts-voting/
 | `outputs/analysis/factor_channel_coefficients.csv` | 双通道系数、通道差与 bootstrap 诊断 |
 | `outputs/analysis/factor_variance_components.csv` | 随机效应方差分解 |
 | `outputs/analysis/factor_sensitivity.csv` | 剔除特殊周/季后的因素系数稳健性 |
+| `outputs/analysis/factor_partner_effects.csv` | 双通道职业舞伴效应及 bootstrap 区间 |
 | `outputs/analysis/placement_model.csv` | 最终名次模型及收敛、bootstrap 诊断 |
 | `outputs/analysis/policy_grid.csv` | ν 网格评价 |
 | `outputs/analysis/policy_selection.json` | ν* 选择、留出评价与采用判断 |
@@ -171,13 +173,14 @@ dwts-voting/
 
 - **估计对象是投票份额，不是绝对票数。** 总票数和真实票数不可识别；`standard_votes_10000` 只是标准化指数。
 - **滚动验证评价事件结果，不评价真实票数准确率。** 留出事件逐周使用此前信息更新，属于滚动结果验证。
+- **概率评分与单点命中分别报告。** 留出季的 NLL 优势不代表命中率也优于基线；两者应分别引用，不用单一指标概括模型表现。
 - **历史回代相容率不是独立验证。** 代表粒子从正似然粒子中选出，高相容率主要是构造性质。
 - **模拟校准不等于现实验证。** 同机制模拟检查实现和恢复能力；冲击及持续误设场景用于暴露模型局限。
 - **结构界不是后验区间。** LP/MILP 结果只由规则推出，部分界只能在严格排序极限下逼近。
 - **单组最优参数不构成稳健性证明。** 份额大小、区间、决赛和政策结论应结合 `outputs/sensitivity/summary.json` 解读。
 - **政策结论可能依赖推断参数。** 不同近优配置若给出不同采用判断，应报告为参数敏感，而不是选择单一有利结果。
 - **关联不等于因果。** 行业、年龄和舞伴系数是条件关联；反事实规则比较不承诺真实政策效果。
-- **赛制假设需要保留。** 第 33 季常规周采用暂定的直接淘汰假设；第 17 季双夜决赛仅作描述，不进入验证分母。
+- **赛制与窗口证据决定验证分母。** 第 33 季常规周采用暂定的直接淘汰假设；分段决赛、第 18 季第 2 周、20 场已排除的特殊流程和 25 场待核实窗口只作描述性估计，不进入验证分母。已核实的结转窗口与混合双淘汰按登记的联合似然进入。多人直接淘汰事件若沿用比赛周投票口径，淘汰事实的核实不等于投票窗口的核实。
 
 完整机器可读口径见 `outputs/research_summary.json` 的 `evidence_contract`。
 
@@ -187,15 +190,16 @@ dwts-voting/
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-当前共 78 项测试，覆盖：
+当前共 87 项测试，覆盖：
 
 - 确定性规则、概率事件引擎与真实数据回归
-- 累计评分、双淘汰、行政离场与特殊决赛
+- 结转窗口、混合双淘汰、行政离场与特殊决赛
 - 粒子滤波、预测指标、随机冠军基线与行顺序不变性
+- 并列处理一致性、先验样本不受当期结果影响
 - 共同种子调参、空首批补样与低 ESS 状态
 - LP/MILP 结构可行界、最大熵点与 season-block bootstrap
 - 四规则比较、扰动和 FFBS 路径
-- 混合效应收敛、优化器一致性与 bootstrap 诊断
+- 稀疏剖面 REML 的稠密 GLS/REML 对照与 bootstrap 诊断
 - 政策选择、模拟校准、参数敏感性和 JSON 序列化
 
 ## 输入数据
