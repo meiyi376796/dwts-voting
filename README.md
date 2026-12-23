@@ -73,6 +73,7 @@ dwts-voting/
 ├── src/dwts_voting/         # 模块化实现
 ├── tests/                   # 自动化测试
 ├── requirements.txt
+├── LICENSE
 └── README.md
 ```
 
@@ -215,3 +216,7 @@ ea99caec6ea243bdb450a1971a95ba8a95701a93be7ff29f0ba3c57d72ddff52
 ```
 
 基础管线每次运行都会重新计算输入哈希并执行数据质量审查。当前数据覆盖 34 季、421 名选手、2,777 个活跃选手周和 335 个结算事件。
+
+## 许可证
+
+本项目使用 [MIT License](LICENSE)。
